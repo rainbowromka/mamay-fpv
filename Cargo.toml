@@ -1,0 +1,10 @@
+[package]
+name = "mamay-fpv"
+version = "0.1.0"
+edition = "2024"
+description = "Редактор горного рельефа и FPV-симулятор «Мамай FPV»"
+
+[dependencies]
+pollster = "1.0.3"
+wgpu = "31.0.1"
+winit = "0.30"

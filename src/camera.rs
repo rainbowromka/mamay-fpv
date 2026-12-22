@@ -73,6 +73,48 @@ impl Camera {
         let ndc = Vec3::new(clip.x, clip.y, clip.z) / clip.w;
         Some(NdcPoint { x: ndc.x, y: ndc.y, z: ndc.z })
     }
+
+    /// Проецирует мировую точку в пиксели вьюпорта (`width`, `height`);
+    /// `None`, если точка за камерой.
+    pub fn world_to_screen(
+        &self,
+        aspect: f32,
+        width: f32,
+        height: f32,
+        point: Vec3,
+    ) -> Option<(f32, f32)> {
+        let ndc = self.world_to_ndc(aspect, point)?;
+        // NDC y направлен вверх, экранные пиксели — вниз.
+        Some(((ndc.x + 1.0) * 0.5 * width, (1.0 - ndc.y) * 0.5 * height))
+    }
+
+    /// Строит мировой луч через точку NDC `(x, y)`: начало — на ближней
+    /// плоскости, направление — к дальней. Пиксель центра кадра `(0, 0)`
+    /// даёт луч вдоль направления взгляда камеры.
+    pub fn ndc_to_world_ray(&self, aspect: f32, x: f32, y: f32) -> crate::picking::Ray {
+        let inverse_mvp = self.mvp_matrix(aspect).inverse();
+        let unproject = |z: f32| {
+            let clip = inverse_mvp * Vec4::new(x, y, z, 1.0);
+            clip.truncate() / clip.w
+        };
+        let near = unproject(0.0);
+        let far = unproject(1.0);
+        crate::picking::Ray::new(near, far - near)
+    }
+
+    /// Строит мировой луч из положения указателя в пикселях вьюпорта.
+    pub fn screen_to_ray(
+        &self,
+        aspect: f32,
+        width: f32,
+        height: f32,
+        x: f32,
+        y: f32,
+    ) -> crate::picking::Ray {
+        let ndc_x = 2.0 * x / width - 1.0;
+        let ndc_y = 1.0 - 2.0 * y / height;
+        self.ndc_to_world_ray(aspect, ndc_x, ndc_y)
+    }
 }
 
 /// Скорость перемещения камеры редактора, м/с.
@@ -533,5 +575,114 @@ mod tests {
         let expected = (DEFAULT_TARGET - DEFAULT_POSITION).normalize();
         assert!((forward - expected).length() < 1e-3);
         assert!(camera.world_to_ndc(16.0 / 9.0, DEFAULT_TARGET).unwrap().is_inside());
+    }
+
+    #[test]
+    fn world_to_screen_places_target_at_viewport_center() {
+        let camera = Camera::default_editor();
+        let (width, height) = (1280.0, 720.0);
+        let aspect = width / height;
+        let (x, y) = camera
+            .world_to_screen(aspect, width, height, DEFAULT_TARGET)
+            .expect("цель перед камерой");
+        assert!((x - width * 0.5).abs() < 1e-2, "цель не по центру по X: {x}");
+        assert!((y - height * 0.5).abs() < 1e-2, "цель не по центру по Y: {y}");
+    }
+
+    #[test]
+    fn world_to_screen_maps_ndc_corners_to_viewport_corners() {
+        // Камера на оси -Y смотрит на начало: мировая точка (-d, -d, 0)
+        // проецируется в левый нижний угол NDC независимо от расстояния.
+        let camera = Camera::new(Vec3::new(0.0, -5.0, 0.0), Vec3::ZERO);
+        let aspect = 1.0;
+        let (width, height) = (100.0, 100.0);
+        let ndc = camera.world_to_ndc(aspect, Vec3::new(-1.0, 0.0, -1.0)).unwrap();
+        let (x, y) = camera.world_to_screen(aspect, width, height, Vec3::new(-1.0, 0.0, -1.0)).unwrap();
+        assert!((x - (ndc.x + 1.0) * 50.0).abs() < 1e-3);
+        assert!((y - (1.0 - ndc.y) * 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn world_to_screen_returns_none_behind_camera() {
+        let camera = Camera::default_editor();
+        let behind = camera.position + (camera.position - camera.target);
+        assert_eq!(camera.world_to_screen(1.0, 100.0, 100.0, behind), None);
+    }
+
+    #[test]
+    fn screen_ray_through_center_matches_view_direction() {
+        let camera = Camera::default_editor();
+        let ray = camera.screen_to_ray(16.0 / 9.0, 1280.0, 720.0, 640.0, 360.0);
+        let expected = (DEFAULT_TARGET - DEFAULT_POSITION).normalize();
+        assert!((ray.direction - expected).length() < 1e-4, "{:?} != {expected:?}", ray.direction);
+        // Начало луча лежит на ближней плоскости перед камерой.
+        assert!((ray.origin - camera.position).length() > NEAR_PLANE * 0.5);
+        assert!((ray.origin - camera.position).length() < NEAR_PLANE * 2.0);
+    }
+
+    #[test]
+    fn screen_ray_origin_is_on_near_plane() {
+        let camera = Camera::default_editor();
+        let aspect = 16.0 / 9.0;
+        let ray = camera.screen_to_ray(aspect, 1280.0, 720.0, 100.0, 650.0);
+        let view = camera.view_matrix();
+        let near_depth = -(view * ray.origin.extend(1.0)).z;
+        assert!(
+            (near_depth - NEAR_PLANE).abs() < 1e-3,
+            "начало луча не на ближней плоскости: {near_depth}"
+        );
+    }
+
+    #[test]
+    fn screen_ray_hits_projected_world_point() {
+        // Сквозная проверка: мировая точка → пиксели → луч → точка на луче.
+        let camera = Camera::default_editor();
+        let aspect = 16.0 / 9.0;
+        let (width, height) = (1280.0, 720.0);
+        let world_point = Vec3::new(0.5, -0.25, 1.5);
+        let (x, y) = camera.world_to_screen(aspect, width, height, world_point).unwrap();
+        let ray = camera.screen_to_ray(aspect, width, height, x, y);
+        // Расстояние от точки до прямой луча должно быть нулевым.
+        let to_point = world_point - ray.origin;
+        let perpendicular = to_point - ray.direction * to_point.dot(ray.direction);
+        assert!(
+            perpendicular.length() < 1e-3,
+            "луч не проходит через исходную точку: {perpendicular:?}"
+        );
+        assert!(to_point.dot(ray.direction) > 0.0, "точка за спиной луча");
+    }
+
+    #[test]
+    fn screen_ray_hits_cube_face_at_screen_position() {
+        // Пиксель центра кадра направлен на центр куба: луч должен попасть
+        // в куб раньше, чем достигнет плоскости XY.
+        let camera = Camera::default_editor();
+        let aspect = 16.0 / 9.0;
+        let ray = camera.screen_to_ray(aspect, 1280.0, 720.0, 640.0, 360.0);
+        let (min, max) = crate::mesh::cube_bounds();
+        let cube_t = ray.aabb_intersection(min, max).expect("центральный луч должен попасть в куб");
+        let plane_t = ray.horizontal_plane_intersection(0.0).unwrap();
+        assert!(cube_t < plane_t);
+        let hit = ray.at(cube_t);
+        assert!(
+            hit.x >= min.x - 1e-4 && hit.x <= max.x + 1e-4
+                && hit.y >= min.y - 1e-4 && hit.y <= max.y + 1e-4
+                && hit.z >= min.z - 1e-4 && hit.z <= max.z + 1e-4,
+            "точка попадания вне куба: {hit:?}"
+        );
+    }
+
+    #[test]
+    fn screen_ray_direction_rotates_with_pixel_offset() {
+        let camera = Camera::default_editor();
+        let aspect = 16.0 / 9.0;
+        let center = camera.screen_to_ray(aspect, 1280.0, 720.0, 640.0, 360.0);
+        let right = camera.screen_to_ray(aspect, 1280.0, 720.0, 1200.0, 360.0);
+        let up = camera.screen_to_ray(aspect, 1280.0, 720.0, 640.0, 40.0);
+        // Сдвиг вправо по экрану наклоняет луч вправо относительно взгляда
+        // (в мировых координатах это векторное произведение взгляда и «вверх»).
+        let screen_right = center.direction.cross(WORLD_UP).normalize();
+        assert!(right.direction.dot(screen_right) > center.direction.dot(screen_right));
+        assert!(up.direction.z > center.direction.z, "сдвиг вверх должен поднимать луч");
     }
 }

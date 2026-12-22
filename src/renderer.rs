@@ -5,11 +5,14 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::camera::{Camera, FrameUniforms, LIGHT_DIRECTION};
-use crate::mesh::{CUBE_INDICES, CUBE_VERTICES, Vertex};
+use crate::mesh::{
+    CUBE_INDICES, CUBE_VERTICES, LineVertex, Vertex, axes_lines, grid_lines, marker_lines,
+};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 const SHADER_SOURCE: &str = include_str!("shaders/cube.wgsl");
+const LINES_SHADER_SOURCE: &str = include_str!("shaders/lines.wgsl");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameColor {
@@ -109,9 +112,14 @@ pub struct Renderer {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
     index_count: u32,
+    line_vertex_buffer: wgpu::Buffer,
+    line_vertex_count: u32,
+    marker_buffer: wgpu::Buffer,
+    marker_vertex_count: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+    line_pipeline: wgpu::RenderPipeline,
     depth_view: wgpu::TextureView,
 }
 
@@ -210,6 +218,25 @@ impl Renderer {
 
         let pipeline = create_pipeline(&device, &config, &bind_group_layout);
 
+        let mut static_lines = grid_lines();
+        static_lines.extend_from_slice(&axes_lines());
+        let line_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grid-axes-vertex-buffer"),
+            size: std::mem::size_of_val(static_lines.as_slice()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&line_vertex_buffer, 0, bytemuck::cast_slice(&static_lines));
+
+        let marker_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hit-marker-vertex-buffer"),
+            size: (std::mem::size_of::<LineVertex>() * marker_lines(glam::Vec3::ZERO).len()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let line_pipeline = create_line_pipeline(&device, &config, &bind_group_layout);
+
         Ok(Self {
             surface,
             device,
@@ -221,9 +248,14 @@ impl Renderer {
             vertex_buffer,
             index_buffer,
             index_count: CUBE_INDICES.len() as u32,
+            line_vertex_buffer,
+            line_vertex_count: static_lines.len() as u32,
+            marker_buffer,
+            marker_vertex_count: 0,
             uniform_buffer,
             bind_group,
             pipeline,
+            line_pipeline,
             depth_view,
         })
     }
@@ -254,6 +286,28 @@ impl Renderer {
 
     pub fn camera_mut(&mut self) -> &mut Camera {
         &mut self.camera
+    }
+
+    /// Размер вьюпорта в пикселях; `(0, 0)`, когда окно свёрнуто.
+    pub fn viewport_size(&self) -> (u32, u32) {
+        if self.is_minimized {
+            (0, 0)
+        } else {
+            (self.config.width, self.config.height)
+        }
+    }
+
+    /// Показывает маркер точки попадания луча указателя; `None` прячет его.
+    pub fn set_marker(&mut self, position: Option<glam::Vec3>) {
+        match position {
+            Some(position) => {
+                let vertices = marker_lines(position);
+                self.queue
+                    .write_buffer(&self.marker_buffer, 0, bytemuck::cast_slice(&vertices));
+                self.marker_vertex_count = vertices.len() as u32;
+            }
+            None => self.marker_vertex_count = 0,
+        }
     }
 
     pub fn render(&mut self) -> Result<(), RenderError> {
@@ -310,6 +364,14 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..self.index_count, 0, 0..1);
+
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
+            pass.draw(0..self.line_vertex_count, 0..1);
+            if self.marker_vertex_count > 0 {
+                pass.set_vertex_buffer(0, self.marker_buffer.slice(..));
+                pass.draw(0..self.marker_vertex_count, 0..1);
+            }
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -414,6 +476,67 @@ fn create_pipeline(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_line_pipeline(
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+    bind_group_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lines-shader"),
+        source: wgpu::ShaderSource::Wgsl(LINES_SHADER_SOURCE.into()),
+    });
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("lines-pipeline-layout"),
+        bind_group_layouts: &[Some(bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lines-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<LineVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x3,
+                ],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: config.format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::LineList,
+            // Отсечение граней для разомкнутых линий неприменимо.
+            cull_mode: None,
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {

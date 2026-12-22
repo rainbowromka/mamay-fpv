@@ -9,7 +9,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::camera::{EditorCameraController, MoveKey};
+use crate::camera::{Camera, EditorCameraController, MoveKey};
+use crate::mesh::cube_bounds;
 use crate::renderer::{RenderError, Renderer};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
@@ -18,6 +19,52 @@ pub const INITIAL_HEIGHT: u32 = 720;
 
 pub fn should_render(is_occluded: bool, is_minimized: bool) -> bool {
     !is_occluded && !is_minimized
+}
+
+/// Находит точку сцены под указателем: ближайшее из пересечений луча с кубом
+/// и плоскостью XY; `None`, если луч не попадает ни в один объект.
+fn pointer_hit(camera: &Camera, viewport: (u32, u32), cursor: (f32, f32)) -> Option<glam::Vec3> {
+    let (width, height) = viewport;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let aspect = width as f32 / height as f32;
+    let ray = camera.screen_to_ray(aspect, width as f32, height as f32, cursor.0, cursor.1);
+    let cube_t = ray.aabb_intersection(cube_bounds().0, cube_bounds().1);
+    let plane_t = ray.horizontal_plane_intersection(0.0);
+    let t = match (cube_t, plane_t) {
+        (Some(cube), Some(plane)) => cube.min(plane),
+        (Some(cube), None) => cube,
+        (None, Some(plane)) => plane,
+        (None, None) => return None,
+    };
+    Some(ray.at(t))
+}
+
+/// Формирует текст диагностики для заголовка окна: позиция и направление
+/// камеры, а также точка сцены под указателем (или «мимо»).
+fn diagnostics_text(
+    camera: &Camera,
+    viewport: (u32, u32),
+    cursor: Option<(f32, f32)>,
+) -> (String, Option<glam::Vec3>) {
+    let position = camera.position;
+    let direction = (camera.target - camera.position).normalize_or_zero();
+    let mut text = format!(
+        "{WINDOW_TITLE} | камера ({:.2}, {:.2}, {:.2}) | взгляд ({:.2}, {:.2}, {:.2})",
+        position.x, position.y, position.z, direction.x, direction.y, direction.z
+    );
+    let hit = cursor.and_then(|cursor| pointer_hit(camera, viewport, cursor));
+    match hit {
+        Some(point) => {
+            text.push_str(&format!(
+                " | указатель ({:.2}, {:.2}, {:.2})",
+                point.x, point.y, point.z
+            ));
+        }
+        None => text.push_str(" | указатель: мимо"),
+    }
+    (text, hit)
 }
 
 fn window_attributes() -> WindowAttributes {
@@ -96,6 +143,8 @@ struct App {
     controller: Option<EditorCameraController>,
     is_occluded: bool,
     is_focused: bool,
+    cursor_position: Option<(f32, f32)>,
+    diagnostics_text: String,
     last_frame: Option<Instant>,
     fatal_error: Option<AppError>,
 }
@@ -230,6 +279,9 @@ impl ApplicationHandler for App {
                     window.request_redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_position = Some((position.x as f32, position.y as f32));
+            }
             WindowEvent::ScaleFactorChanged { .. } => {
                 let size = window.inner_size();
                 self.resize_renderer(event_loop, size.width, size.height);
@@ -253,6 +305,20 @@ impl ApplicationHandler for App {
                 self.last_frame = Some(now);
                 if let Some(controller) = &self.controller {
                     controller.update_camera(renderer.camera_mut(), dt);
+                }
+
+                let (width, height) = renderer.viewport_size();
+                if width > 0 && height > 0 {
+                    let (text, marker) = diagnostics_text(
+                        renderer.camera(),
+                        (width, height),
+                        self.cursor_position,
+                    );
+                    renderer.set_marker(marker);
+                    if text != self.diagnostics_text {
+                        window.set_title(&text);
+                        self.diagnostics_text = text;
+                    }
                 }
 
                 if !should_render(self.is_occluded, renderer.is_minimized()) {
@@ -333,5 +399,53 @@ mod tests {
         assert!(is_boost_key(KeyCode::ShiftLeft));
         assert!(is_boost_key(KeyCode::ShiftRight));
         assert!(!is_boost_key(KeyCode::ControlLeft));
+    }
+
+    #[test]
+    fn pointer_hit_at_screen_center_reaches_cube() {
+        let camera = Camera::default_editor();
+        let viewport = (1280, 720);
+        let hit = pointer_hit(&camera, viewport, (640.0, 360.0)).expect("центр кадра — куб");
+        let (min, max) = cube_bounds();
+        assert!(
+            hit.x >= min.x - 1e-3 && hit.x <= max.x + 1e-3
+                && hit.y >= min.y - 1e-3 && hit.y <= max.y + 1e-3
+                && hit.z >= min.z - 1e-3 && hit.z <= max.z + 1e-3,
+            "попадание вне куба: {hit:?}"
+        );
+    }
+
+    #[test]
+    fn pointer_hit_on_empty_plane_reports_xy_point() {
+        let camera = Camera::default_editor();
+        let viewport = (1280, 720);
+        // Нижний край кадра: луч проходит мимо куба и попадает в плоскость XY.
+        let hit = pointer_hit(&camera, viewport, (640.0, 719.0)).expect("луч должен достичь плоскости");
+        assert!(hit.z.abs() < 1e-3, "точка не на плоскости XY: {hit:?}");
+    }
+
+    #[test]
+    fn pointer_hit_returns_none_for_empty_viewport() {
+        let camera = Camera::default_editor();
+        assert_eq!(pointer_hit(&camera, (0, 0), (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn diagnostics_text_shows_camera_state_and_hit() {
+        let camera = Camera::default_editor();
+        let (text, hit) = diagnostics_text(&camera, (1280, 720), Some((640.0, 360.0)));
+        assert!(text.starts_with(WINDOW_TITLE));
+        assert!(text.contains("камера ("), "нет позиции камеры: {text}");
+        assert!(text.contains("взгляд ("), "нет направления камеры: {text}");
+        assert!(text.contains("указатель ("), "нет точки указателя: {text}");
+        assert!(hit.is_some());
+    }
+
+    #[test]
+    fn diagnostics_text_marks_miss_without_hit() {
+        let camera = Camera::default_editor();
+        let (text, hit) = diagnostics_text(&camera, (1280, 720), None);
+        assert!(text.contains("указатель: мимо"));
+        assert_eq!(hit, None);
     }
 }

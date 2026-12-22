@@ -248,6 +248,14 @@ impl Renderer {
         self.is_minimized
     }
 
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    pub fn camera_mut(&mut self) -> &mut Camera {
+        &mut self.camera
+    }
+
     pub fn render(&mut self) -> Result<(), RenderError> {
         if self.is_minimized {
             return Ok(());

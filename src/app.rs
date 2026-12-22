@@ -1,12 +1,15 @@
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
+use crate::camera::{EditorCameraController, MoveKey};
 use crate::renderer::{RenderError, Renderer};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
@@ -24,6 +27,23 @@ fn window_attributes() -> WindowAttributes {
             f64::from(INITIAL_WIDTH),
             f64::from(INITIAL_HEIGHT),
         ))
+}
+
+/// Сопоставляет физические клавиши клавишам перемещения камеры редактора.
+fn move_key_for(code: KeyCode) -> Option<MoveKey> {
+    match code {
+        KeyCode::KeyW | KeyCode::ArrowUp => Some(MoveKey::Forward),
+        KeyCode::KeyS | KeyCode::ArrowDown => Some(MoveKey::Back),
+        KeyCode::KeyA | KeyCode::ArrowLeft => Some(MoveKey::Left),
+        KeyCode::KeyD | KeyCode::ArrowRight => Some(MoveKey::Right),
+        KeyCode::KeyQ => Some(MoveKey::Up),
+        KeyCode::KeyE => Some(MoveKey::Down),
+        _ => None,
+    }
+}
+
+fn is_boost_key(code: KeyCode) -> bool {
+    matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +93,10 @@ pub fn run() -> Result<(), AppError> {
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    controller: Option<EditorCameraController>,
     is_occluded: bool,
+    is_focused: bool,
+    last_frame: Option<Instant>,
     fatal_error: Option<AppError>,
 }
 
@@ -118,6 +141,9 @@ impl ApplicationHandler for App {
         };
 
         window.request_redraw();
+        self.is_focused = window.has_focus();
+        self.last_frame = Some(Instant::now());
+        self.controller = Some(EditorCameraController::from_camera(renderer.camera()));
         self.renderer = Some(renderer);
         self.window = Some(window);
     }
@@ -125,7 +151,10 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.renderer = None;
         self.window = None;
+        self.controller = None;
+        self.last_frame = None;
         self.is_occluded = false;
+        self.is_focused = false;
     }
 
     fn window_event(
@@ -146,6 +175,54 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                self.is_focused = focused;
+                if !focused {
+                    if let Some(controller) = &mut self.controller {
+                        controller.release_all();
+                    }
+                    window.set_cursor_visible(true);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event, is_synthetic, ..
+            } => {
+                // Управление обрабатывается только у активного окна;
+                // синтетические повторы при возврате фокуса пропускаются.
+                if !self.is_focused || is_synthetic {
+                    return;
+                }
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                let pressed = event.state == ElementState::Pressed;
+                if let Some(key) = move_key_for(code) {
+                    if let Some(controller) = &mut self.controller {
+                        controller.set_key(key, pressed);
+                    }
+                } else if is_boost_key(code) {
+                    if let Some(controller) = &mut self.controller {
+                        controller.set_boost(pressed);
+                    }
+                } else if pressed
+                    && code == KeyCode::KeyF
+                    && let (Some(controller), Some(renderer)) =
+                        (&mut self.controller, &mut self.renderer)
+                {
+                    controller.reset_to_default(renderer.camera_mut());
+                }
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                let looking = self.is_focused && state == ElementState::Pressed;
+                if let Some(controller) = &mut self.controller {
+                    controller.is_looking = looking;
+                }
+                window.set_cursor_visible(!looking);
             }
             WindowEvent::Resized(size) => {
                 self.resize_renderer(event_loop, size.width, size.height);
@@ -168,6 +245,16 @@ impl ApplicationHandler for App {
                     return;
                 };
 
+                let now = Instant::now();
+                let dt = self
+                    .last_frame
+                    .map(|last| now.saturating_duration_since(last))
+                    .unwrap_or(Duration::ZERO);
+                self.last_frame = Some(now);
+                if let Some(controller) = &self.controller {
+                    controller.update_camera(renderer.camera_mut(), dt);
+                }
+
                 if !should_render(self.is_occluded, renderer.is_minimized()) {
                     return;
                 }
@@ -178,6 +265,22 @@ impl ApplicationHandler for App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if !self.is_focused {
+            return;
+        }
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && let Some(controller) = &mut self.controller
+        {
+            controller.look(dx as f32, dy as f32);
         }
     }
 }
@@ -214,5 +317,21 @@ mod tests {
         let message = error.to_string();
         assert!(message.starts_with("Ошибка графики:"));
         assert!(message.contains("графическое устройство"));
+    }
+
+    #[test]
+    fn move_key_mapping_matches_editor_controls() {
+        assert_eq!(move_key_for(KeyCode::KeyW), Some(MoveKey::Forward));
+        assert_eq!(move_key_for(KeyCode::ArrowUp), Some(MoveKey::Forward));
+        assert_eq!(move_key_for(KeyCode::KeyS), Some(MoveKey::Back));
+        assert_eq!(move_key_for(KeyCode::KeyA), Some(MoveKey::Left));
+        assert_eq!(move_key_for(KeyCode::KeyD), Some(MoveKey::Right));
+        assert_eq!(move_key_for(KeyCode::KeyQ), Some(MoveKey::Up));
+        assert_eq!(move_key_for(KeyCode::KeyE), Some(MoveKey::Down));
+        assert_eq!(move_key_for(KeyCode::Space), None);
+        assert_eq!(move_key_for(KeyCode::KeyF), None);
+        assert!(is_boost_key(KeyCode::ShiftLeft));
+        assert!(is_boost_key(KeyCode::ShiftRight));
+        assert!(!is_boost_key(KeyCode::ControlLeft));
     }
 }

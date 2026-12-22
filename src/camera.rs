@@ -1,7 +1,9 @@
 /// Камера редактора и матрицы преобразований.
 ///
 /// Мировая система координат: XY — плоскость карты, Z — вертикальная ось вверх.
-use glam::{Mat4, Vec3, Vec4};/// Мировая ось «вверх».
+use glam::{Mat4, Vec3, Vec4};
+
+/// Мировая ось «вверх».
 pub const WORLD_UP: Vec3 = Vec3::Z;
 
 /// Вертикальное поле зрения в радианах (около 60°).
@@ -70,6 +72,172 @@ impl Camera {
         }
         let ndc = Vec3::new(clip.x, clip.y, clip.z) / clip.w;
         Some(NdcPoint { x: ndc.x, y: ndc.y, z: ndc.z })
+    }
+}
+
+/// Скорость перемещения камеры редактора, м/с.
+pub const MOVE_SPEED: f32 = 5.0;
+/// Множитель скорости при зажатом Shift.
+pub const BOOST_MULTIPLIER: f32 = 4.0;
+/// Чувствительность осмотра мышью, рад/пиксель.
+pub const LOOK_SENSITIVITY: f32 = 0.0025;
+/// Максимальный угол наклона вверх/вниз (чуть меньше 90°): при его достижении
+/// камера останавливается, поэтому не может перевернуться через вертикаль.
+pub const PITCH_LIMIT_RADIANS: f32 = 1.55;
+/// Предельное время одного кадра при обновлении камеры: защищает от скачка
+/// перемещения после паузы или сворачивания окна.
+pub const MAX_FRAME_TIME: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Направление взгляда для углов осмотра (Z вверх):
+/// `yaw` — поворот в плоскости XY от оси +X, `pitch` — наклон от горизонта.
+pub fn direction_from_angles(yaw: f32, pitch: f32) -> Vec3 {
+    let (pitch_sin, pitch_cos) = pitch.sin_cos();
+    let (yaw_sin, yaw_cos) = yaw.sin_cos();
+    Vec3::new(pitch_cos * yaw_cos, pitch_cos * yaw_sin, pitch_sin)
+}
+
+/// Углы осмотра, соответствующие направлению взгляда (обратное преобразование).
+pub fn angles_from_direction(direction: Vec3) -> (f32, f32) {
+    let yaw = direction.y.atan2(direction.x);
+    let pitch = (direction.z / direction.length()).clamp(-1.0, 1.0).asin();
+    (yaw, pitch)
+}
+
+/// Клавиши перемещения камеры редактора.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveKey {
+    Forward,
+    Back,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HeldKeys {
+    forward: bool,
+    back: bool,
+    left: bool,
+    right: bool,
+    up: bool,
+    down: bool,
+    boost: bool,
+}
+
+/// Контроллер свободного облёта камеры редактора.
+///
+/// Хранит углы осмотра (yaw/pitch) и состояние клавиш; по шагу времени
+/// переносит [`Camera`]. Скорость задаётся в м/с и умножается на `dt`,
+/// поэтому не зависит от частоты кадров.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorCameraController {
+    pub yaw: f32,
+    pub pitch: f32,
+    /// Зажата ли правая кнопка мыши (осмотр активен).
+    pub is_looking: bool,
+    move_speed: f32,
+    boost_multiplier: f32,
+    look_sensitivity: f32,
+    held: HeldKeys,
+}
+
+impl EditorCameraController {
+    /// Создаёт контроллер, повторяющий направление взгляда данной камеры.
+    pub fn from_camera(camera: &Camera) -> Self {
+        let (yaw, pitch) = angles_from_direction(camera.target - camera.position);
+        Self {
+            yaw,
+            pitch,
+            is_looking: false,
+            move_speed: MOVE_SPEED,
+            boost_multiplier: BOOST_MULTIPLIER,
+            look_sensitivity: LOOK_SENSITIVITY,
+            held: HeldKeys::default(),
+        }
+    }
+
+    /// Контроллер для стартовой камеры редактора.
+    pub fn default_editor() -> Self {
+        Self::from_camera(&Camera::default_editor())
+    }
+
+    pub fn set_key(&mut self, key: MoveKey, pressed: bool) {
+        match key {
+            MoveKey::Forward => self.held.forward = pressed,
+            MoveKey::Back => self.held.back = pressed,
+            MoveKey::Left => self.held.left = pressed,
+            MoveKey::Right => self.held.right = pressed,
+            MoveKey::Up => self.held.up = pressed,
+            MoveKey::Down => self.held.down = pressed,
+        }
+    }
+
+    pub fn set_boost(&mut self, pressed: bool) {
+        self.held.boost = pressed;
+    }
+
+    /// Отпускает все клавиши и осмотр (потеря фокуса окна).
+    pub fn release_all(&mut self) {
+        self.held = HeldKeys::default();
+        self.is_looking = false;
+    }
+
+    /// Применяет смещение мыши к углам осмотра, пока зажата правая кнопка.
+    /// Наклон ограничен [`PITCH_LIMIT_RADIANS`], поэтому камера не переворачивается.
+    pub fn look(&mut self, delta_x: f32, delta_y: f32) {
+        if !self.is_looking {
+            return;
+        }
+        self.yaw -= delta_x * self.look_sensitivity;
+        self.pitch = (self.pitch - delta_y * self.look_sensitivity)
+            .clamp(-PITCH_LIMIT_RADIANS, PITCH_LIMIT_RADIANS);
+    }
+
+    /// Переносит камеру на шаг `dt`: движение WASD — относительно текущего
+    /// направления взгляда, Q/E — строго по мировой оси Z, Shift ускоряет.
+    pub fn update_camera(&self, camera: &mut Camera, dt: std::time::Duration) {
+        let dt = dt.min(MAX_FRAME_TIME).as_secs_f32();
+        let forward = direction_from_angles(self.yaw, self.pitch);
+        let right = forward.cross(WORLD_UP).normalize_or_zero();
+
+        let mut motion = Vec3::ZERO;
+        if self.held.forward {
+            motion += forward;
+        }
+        if self.held.back {
+            motion -= forward;
+        }
+        if self.held.right {
+            motion += right;
+        }
+        if self.held.left {
+            motion -= right;
+        }
+        if self.held.up {
+            motion += WORLD_UP;
+        }
+        if self.held.down {
+            motion -= WORLD_UP;
+        }
+        if motion.length_squared() > 1.0 {
+            motion = motion.normalize();
+        }
+
+        let speed = self.move_speed
+            * if self.held.boost {
+                self.boost_multiplier
+            } else {
+                1.0
+            };
+        camera.position += motion * (speed * dt);
+        camera.target = camera.position + forward;
+    }
+
+    /// Возвращает камеру к стартовому виду на куб.
+    pub fn reset_to_default(&mut self, camera: &mut Camera) {
+        *camera = Camera::default_editor();
+        *self = Self::default_editor();
     }
 }
 
@@ -198,5 +366,172 @@ mod tests {
         assert!(clip.w > 0.0);
         assert!((clip.x / clip.w).abs() < EPSILON);
         assert!((clip.y / clip.w).abs() < EPSILON);
+    }
+
+    #[test]
+    fn angles_round_trip_reproduces_direction() {
+        let expected = (DEFAULT_TARGET - DEFAULT_POSITION).normalize();
+        let (yaw, pitch) = angles_from_direction(expected);
+        let actual = direction_from_angles(yaw, pitch);
+        assert!((actual - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn controller_matches_default_camera_direction() {
+        let mut camera = Camera::default_editor();
+        let controller = EditorCameraController::default_editor();
+        let expected = (DEFAULT_TARGET - DEFAULT_POSITION).normalize();
+        let actual = direction_from_angles(controller.yaw, controller.pitch);
+        assert!((actual - expected).length() < 1e-3);
+        // Обновление с нулевым шагом не двигает камеру, но восстанавливает цель
+        // в одном метре от позиции вдоль направления взгляда.
+        controller.update_camera(&mut camera, std::time::Duration::ZERO);
+        assert!((camera.position - DEFAULT_POSITION).length() < 1e-4);
+        let rebuilt = (camera.target - camera.position).normalize();
+        assert!((rebuilt - expected).length() < 1e-3);
+    }
+
+    #[test]
+    fn look_ignores_mouse_without_right_button() {
+        let mut controller = EditorCameraController::default_editor();
+        let (yaw, pitch) = (controller.yaw, controller.pitch);
+        controller.look(120.0, -80.0);
+        assert_eq!((controller.yaw, controller.pitch), (yaw, pitch));
+    }
+
+    #[test]
+    fn look_clamps_pitch_and_camera_never_flips() {
+        let mut camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.is_looking = true;
+
+        controller.look(0.0, -1.0e7);
+        assert_eq!(controller.pitch, PITCH_LIMIT_RADIANS);
+        controller.look(0.0, 2.0e7);
+        assert_eq!(controller.pitch, -PITCH_LIMIT_RADIANS);
+        controller.look(3.0e6, -3.0e6);
+        controller.update_camera(&mut camera, std::time::Duration::ZERO);
+
+        let forward = direction_from_angles(controller.yaw, controller.pitch);
+        assert!(forward.is_finite() && forward.length() > 0.99);
+        // Взгляд не проходит через вертикаль: мировой «верх» остаётся вверху кадра.
+        let up_in_view = camera.view_matrix().transform_vector3(WORLD_UP);
+        assert!(up_in_view.y > 0.0, "камера перевернулась: {up_in_view:?}");
+    }
+
+    #[test]
+    fn forward_key_moves_camera_along_view_direction() {
+        let mut camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+
+        let before = camera.position;
+        let forward = direction_from_angles(controller.yaw, controller.pitch);
+        controller.update_camera(&mut camera, std::time::Duration::from_millis(50));
+
+        let displacement = camera.position - before;
+        let expected = forward * (MOVE_SPEED * 0.05);
+        assert!((displacement - expected).length() < 1e-4, "{displacement:?} != {expected:?}");
+    }
+
+    #[test]
+    fn vertical_keys_move_camera_only_along_z() {
+        let mut camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Up, true);
+
+        let before = camera.position;
+        controller.update_camera(&mut camera, std::time::Duration::from_millis(50));
+
+        assert_eq!(camera.position.x, before.x);
+        assert_eq!(camera.position.y, before.y);
+        assert!((camera.position.z - before.z - MOVE_SPEED * 0.05).abs() < 1e-4);
+    }
+
+    #[test]
+    fn movement_speed_is_independent_of_frame_rate() {
+        let camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+        controller.set_key(MoveKey::Right, true);
+        controller.set_key(MoveKey::Up, true);
+
+        let mut many_frames = camera;
+        for _ in 0..10 {
+            controller.update_camera(&mut many_frames, std::time::Duration::from_millis(10));
+        }
+        let mut single_frame = camera;
+        controller.update_camera(&mut single_frame, std::time::Duration::from_millis(100));
+
+        assert!(
+            (many_frames.position - single_frame.position).length() < 1e-4,
+            "позиции разошлись: {:?} != {:?}",
+            many_frames.position,
+            single_frame.position
+        );
+    }
+
+    #[test]
+    fn frame_time_is_clamped_to_avoid_huge_jumps() {
+        let mut camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+
+        controller.update_camera(&mut camera, std::time::Duration::from_secs(60));
+        let traveled = (camera.position - DEFAULT_POSITION).length();
+        assert!(traveled <= MOVE_SPEED * MAX_FRAME_TIME.as_secs_f32() + 1e-4);
+    }
+
+    #[test]
+    fn boost_multiplier_increases_travel_distance() {
+        let camera = Camera::default_editor();
+
+        let mut boosted = camera;
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+        controller.set_boost(true);
+        controller.update_camera(&mut boosted, std::time::Duration::from_millis(100));
+
+        let mut normal = camera;
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+        controller.update_camera(&mut normal, std::time::Duration::from_millis(100));
+
+        let boosted_distance = (boosted.position - camera.position).length();
+        let normal_distance = (normal.position - camera.position).length();
+        assert!(
+            (boosted_distance / normal_distance - BOOST_MULTIPLIER).abs() < 1e-3,
+            "ускорение не равно {BOOST_MULTIPLIER}: {boosted_distance} / {normal_distance}"
+        );
+    }
+
+    #[test]
+    fn release_all_stops_movement_and_look() {
+        let mut camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+        controller.is_looking = true;
+
+        controller.release_all();
+        controller.update_camera(&mut camera, std::time::Duration::from_millis(50));
+        assert!((camera.position - DEFAULT_POSITION).length() < 1e-4);
+        assert!(!controller.is_looking);
+    }
+
+    #[test]
+    fn reset_restores_default_view_on_cube() {
+        let mut camera = Camera::default_editor();
+        let mut controller = EditorCameraController::default_editor();
+        controller.set_key(MoveKey::Forward, true);
+        controller.is_looking = true;
+        controller.look(500.0, -300.0);
+        controller.update_camera(&mut camera, std::time::Duration::from_millis(100));
+
+        controller.reset_to_default(&mut camera);
+        assert!((camera.position - DEFAULT_POSITION).length() < 1e-4);
+        let forward = direction_from_angles(controller.yaw, controller.pitch);
+        let expected = (DEFAULT_TARGET - DEFAULT_POSITION).normalize();
+        assert!((forward - expected).length() < 1e-3);
+        assert!(camera.world_to_ndc(16.0 / 9.0, DEFAULT_TARGET).unwrap().is_inside());
     }
 }

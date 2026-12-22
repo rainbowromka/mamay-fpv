@@ -5,6 +5,8 @@ edition = "2024"
 description = "Редактор горного рельефа и FPV-симулятор «Мамай FPV»"
 
 [dependencies]
+bytemuck = { version = "1.22", features = ["derive"] }
+glam = { version = "0.30", features = ["bytemuck"] }
 pollster = "1.0.3"
 wgpu = "31.0.1"
 winit = "0.30"

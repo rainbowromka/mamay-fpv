@@ -138,6 +138,19 @@ impl Camera {
 pub const MOVE_SPEED: f32 = 5.0;
 /// Множитель скорости при зажатом Shift.
 pub const BOOST_MULTIPLIER: f32 = 4.0;
+/// Расстояние до точки фокуса, при котором масштаб скорости WASD равен 1:
+/// при меньших расстояниях скорость остаётся базовой.
+pub const SPEED_REFERENCE_DISTANCE: f32 = 10.0;
+/// Максимальный масштаб скорости WASD от расстояния до точки фокуса.
+pub const MAX_SPEED_SCALE: f32 = 100.0;
+/// Доля расстояния до точки фокуса, на которую один шаг колеса мыши
+/// приближает или отдаляет камеру.
+pub const ZOOM_FRACTION: f32 = 0.1;
+/// Минимальная высота камеры над поверхностью (Z = 0), м.
+pub const MIN_CAMERA_HEIGHT: f32 = 0.5;
+/// Предельное удаление камеры от начала координат: дальняя плоскость
+/// минус запас, чтобы сцена не выходила за глубину обзора.
+pub const MAX_CAMERA_RADIUS: f32 = FAR_PLANE * 0.8;
 /// Чувствительность осмотра мышью, рад/пиксель.
 pub const LOOK_SENSITIVITY: f32 = 0.0025;
 /// Максимальный угол наклона вверх/вниз (чуть меньше 90°): при его достижении
@@ -160,6 +173,17 @@ pub fn angles_from_direction(direction: Vec3) -> (f32, f32) {
     let yaw = direction.y.atan2(direction.x);
     let pitch = (direction.z / direction.length()).clamp(-1.0, 1.0).asin();
     (yaw, pitch)
+}
+
+/// Прижимает позицию камеры к допустимой области: не ниже поверхности
+/// и не дальше [`MAX_CAMERA_RADIUS`] от начала координат.
+pub fn clamp_camera_position(position: Vec3) -> Vec3 {
+    let mut clamped = position.max(Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, MIN_CAMERA_HEIGHT));
+    let radius = clamped.length();
+    if radius > MAX_CAMERA_RADIUS {
+        clamped *= MAX_CAMERA_RADIUS / radius;
+    }
+    clamped
 }
 
 /// Клавиши перемещения камеры редактора.
@@ -188,17 +212,24 @@ struct HeldKeys {
 ///
 /// Хранит углы осмотра (yaw/pitch) и состояние клавиш; по шагу времени
 /// переносит [`Camera`]. Скорость задаётся в м/с и умножается на `dt`,
-/// поэтому не зависит от частоты кадров.
+/// поэтому не зависит от частоты кадров. WASD масштабируется расстоянием
+/// до точки фокуса (см. [`Self::set_focus_distance`]), колесо мыши —
+/// [`Self::apply_zoom`], удержание средней кнопки — [`Self::pan`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorCameraController {
     pub yaw: f32,
     pub pitch: f32,
     /// Зажата ли правая кнопка мыши (осмотр активен).
     pub is_looking: bool,
+    /// Зажато ли колесико мыши (параллельный сдвиг активен).
+    pub is_panning: bool,
     move_speed: f32,
     boost_multiplier: f32,
     look_sensitivity: f32,
     held: HeldKeys,
+    /// Расстояние до точки под курсором; `None` — курсор не наведён
+    /// на сцену, скорость WASD остаётся базовой.
+    focus_distance: Option<f32>,
 }
 
 impl EditorCameraController {
@@ -209,11 +240,28 @@ impl EditorCameraController {
             yaw,
             pitch,
             is_looking: false,
+            is_panning: false,
             move_speed: MOVE_SPEED,
             boost_multiplier: BOOST_MULTIPLIER,
             look_sensitivity: LOOK_SENSITIVITY,
             held: HeldKeys::default(),
+            focus_distance: None,
         }
+    }
+
+    /// Задаёт расстояние до точки фокуса под курсором: от него зависят
+    /// скорость WASD, шаг колеса и масштаб пана.
+    pub fn set_focus_distance(&mut self, distance: Option<f32>) {
+        self.focus_distance = distance.filter(|distance| *distance > 0.0 && distance.is_finite());
+    }
+
+    /// Масштаб скорости WASD от расстояния до точки фокуса:
+    /// 1 при отсутствии фокуса или рядом с ним, линейный рост дальше,
+    /// ограниченный [`MAX_SPEED_SCALE`].
+    pub fn speed_scale(&self) -> f32 {
+        self.focus_distance
+            .map(|distance| (distance / SPEED_REFERENCE_DISTANCE).clamp(1.0, MAX_SPEED_SCALE))
+            .unwrap_or(1.0)
     }
 
     pub fn set_key(&mut self, key: MoveKey, pressed: bool) {
@@ -231,10 +279,11 @@ impl EditorCameraController {
         self.held.boost = pressed;
     }
 
-    /// Отпускает все клавиши и осмотр (потеря фокуса окна).
+    /// Отпускает все клавиши, осмотр и пан (потеря фокуса окна).
     pub fn release_all(&mut self) {
         self.held = HeldKeys::default();
         self.is_looking = false;
+        self.is_panning = false;
     }
 
     /// Применяет смещение мыши к углам осмотра, пока зажата правая кнопка.
@@ -249,7 +298,9 @@ impl EditorCameraController {
     }
 
     /// Переносит камеру на шаг `dt`: движение WASD — относительно текущего
-    /// направления взгляда, Q/E — строго по мировой оси Z, Shift ускоряет.
+    /// направления взгляда со скоростью, масштабированной расстоянием
+    /// до точки фокуса, Q/E — строго по мировой оси Z, Shift ускоряет.
+    /// Позиция прижимается к допустимой области (см. [`clamp_camera_position`]).
     pub fn update_camera(&self, camera: &mut Camera, dt: std::time::Duration) {
         let dt = dt.min(MAX_FRAME_TIME).as_secs_f32();
         let forward = direction_from_angles(self.yaw, self.pitch);
@@ -279,12 +330,42 @@ impl EditorCameraController {
         }
 
         let speed = self.move_speed
+            * self.speed_scale()
             * if self.held.boost {
                 self.boost_multiplier
             } else {
                 1.0
             };
-        camera.position += motion * (speed * dt);
+        camera.position = clamp_camera_position(camera.position + motion * (speed * dt));
+        camera.target = camera.position + forward;
+    }
+
+    /// Приближает (`lines` > 0) или отдаляет (`lines` < 0) камеру,
+    /// сохраняя ориентацию: сдвиг вдоль направления взгляда на
+    /// [`ZOOM_FRACTION`] расстояния до точки фокуса за шаг прокрутки.
+    /// Один шаг не пронзает точку фокуса и не уводит камеру за пределы
+    /// допустимой области.
+    pub fn apply_zoom(&self, camera: &mut Camera, focus_distance: f32, lines: f32) {
+        if !lines.is_finite() || focus_distance <= 0.0 || !focus_distance.is_finite() {
+            return;
+        }
+        let forward = direction_from_angles(self.yaw, self.pitch);
+        let step = (focus_distance * ZOOM_FRACTION * lines)
+            .clamp(-focus_distance, focus_distance * (1.0 - ZOOM_FRACTION));
+        camera.position = clamp_camera_position(camera.position + forward * step);
+        camera.target = camera.position + forward;
+    }
+
+    /// Сдвигает камеру параллельно плоскости взгляда (pan при зажатом
+    /// колесе мыши): `world_per_pixel` — сколько метров в точке фокуса
+    /// проходит один пиксель, поэтому захват точки остаётся под курсором.
+    pub fn pan(&self, camera: &mut Camera, delta_x: f32, delta_y: f32, world_per_pixel: f32) {
+        let forward = direction_from_angles(self.yaw, self.pitch);
+        let right = forward.cross(WORLD_UP).normalize_or_zero();
+        let up = right.cross(forward);
+        // Захват: перетаскивание вправо везёт сцену вправо, камера едет влево.
+        let offset = (-right * delta_x + up * delta_y) * world_per_pixel;
+        camera.position = clamp_camera_position(camera.position + offset);
         camera.target = camera.position + forward;
     }
 
@@ -583,6 +664,167 @@ mod tests {
         assert!(
             (boosted_distance / normal_distance - BOOST_MULTIPLIER).abs() < 1e-3,
             "ускорение не равно {BOOST_MULTIPLIER}: {boosted_distance} / {normal_distance}"
+        );
+    }
+
+    #[test]
+    fn wasd_speed_scales_with_focus_distance() {
+        let camera = test_camera();
+        let mut near = camera;
+        let mut far = camera;
+
+        let mut near_controller = EditorCameraController::from_camera(&camera);
+        near_controller.set_key(MoveKey::Forward, true);
+        near_controller.set_focus_distance(Some(20.0)); // масштаб 2
+        near_controller.update_camera(&mut near, std::time::Duration::from_millis(10));
+
+        let mut far_controller = EditorCameraController::from_camera(&camera);
+        far_controller.set_key(MoveKey::Forward, true);
+        far_controller.set_focus_distance(Some(2000.0)); // масштаб 100 (потолок)
+        far_controller.update_camera(&mut far, std::time::Duration::from_millis(10));
+
+        let near_distance = (near.position - camera.position).length();
+        let far_distance = (far.position - camera.position).length();
+        assert!(
+            (far_distance / near_distance - 50.0).abs() < 1e-3,
+            "ускорение от расстояния неверно: {far_distance} / {near_distance}"
+        );
+    }
+
+    #[test]
+    fn speed_scale_is_capped_at_maximum() {
+        let camera = test_camera();
+        let mut controller = EditorCameraController::from_camera(&camera);
+        controller.set_key(MoveKey::Forward, true);
+        controller.set_focus_distance(Some(1.0e9));
+        assert_eq!(controller.speed_scale(), MAX_SPEED_SCALE);
+
+        let mut moved = camera;
+        controller.update_camera(&mut moved, std::time::Duration::from_millis(10));
+        let distance = (moved.position - camera.position).length();
+        assert!(
+            (distance - MOVE_SPEED * MAX_SPEED_SCALE * 0.01).abs() < 1e-2,
+            "превышен потолок скорости: {distance}"
+        );
+    }
+
+    #[test]
+    fn zoom_step_shrinks_as_camera_approaches_focus() {
+        // Камера строго над точкой фокуса: каждый шаг колеса сокращает
+        // оставшееся расстояние в 0.9 раза, поэтому шаги убывают геометрически.
+        let mut camera = Camera::new(Vec3::new(0.0, 0.0, 100.0), Vec3::ZERO);
+        let controller = EditorCameraController::from_camera(&camera);
+        let forward = direction_from_angles(controller.yaw, controller.pitch);
+
+        controller.apply_zoom(&mut camera, 100.0, 1.0);
+        let step1 = 100.0 - camera.position.z;
+        assert!((step1 - 10.0).abs() < 1e-3, "первый шаг: {step1}");
+        let direction_after = (camera.target - camera.position).normalize();
+        assert!(
+            (direction_after - forward).length() < 1e-5,
+            "зум изменил ориентацию камеры"
+        );
+
+        controller.apply_zoom(&mut camera, 90.0, 1.0);
+        let step2 = 90.0 - camera.position.z;
+        assert!(
+            (step2 / step1 - 0.9).abs() < 1e-3,
+            "шаг не уменьшается с расстоянием: {step2} / {step1}"
+        );
+        assert!((camera.target - camera.position).normalize().dot(forward) > 0.99999);
+    }
+
+    #[test]
+    fn repeated_zoom_in_stops_above_surface() {
+        let mut camera = Camera::new(Vec3::new(0.0, 0.0, 50.0), Vec3::ZERO);
+        let controller = EditorCameraController::from_camera(&camera);
+        for _ in 0..500 {
+            let distance = camera.position.z.max(MIN_CAMERA_HEIGHT);
+            controller.apply_zoom(&mut camera, distance, 3.0);
+        }
+        assert!(
+            camera.position.z >= MIN_CAMERA_HEIGHT,
+            "камера прошла сквозь поверхность: {:?}",
+            camera.position
+        );
+        assert!(
+            camera.position.z < 1.0,
+            "приближение не достигло поверхности: {:?}",
+            camera.position
+        );
+        let forward = (camera.target - camera.position).normalize();
+        assert!(forward.z < 0.0, "камера развернулась при приближении");
+    }
+
+    #[test]
+    fn zoom_out_is_limited_by_max_camera_radius() {
+        let mut camera = test_camera();
+        let controller = EditorCameraController::from_camera(&camera);
+        for _ in 0..100 {
+            controller.apply_zoom(&mut camera, 10_000.0, -10.0);
+        }
+        assert!(
+            camera.position.length() <= MAX_CAMERA_RADIUS + 1e-3,
+            "камера ушла за предельный радиус: {:?}",
+            camera.position
+        );
+    }
+
+    #[test]
+    fn pan_slides_camera_in_view_plane_and_keeps_direction() {
+        let mut camera = test_camera();
+        let controller = EditorCameraController::from_camera(&camera);
+        let forward = direction_from_angles(controller.yaw, controller.pitch);
+        let right = forward.cross(WORLD_UP).normalize();
+        let start = camera.position;
+
+        controller.pan(&mut camera, 10.0, 0.0, 0.5);
+
+        let offset = camera.position - start;
+        assert!(
+            (offset - (-right) * 5.0).length() < 1e-4,
+            "pan не по оси «вправо» камеры: {offset:?}"
+        );
+        let direction_after = (camera.target - camera.position).normalize();
+        assert!(
+            (direction_after - forward).length() < 1e-5,
+            "pan изменил направление взгляда"
+        );
+    }
+
+    #[test]
+    fn pan_keeps_grabbed_point_under_cursor() {
+        // Захват: точка на расстоянии фокуса под курсором остаётся под ним
+        // после pan на (dx, dy) пикселей при world_per_pixel из проекции.
+        let camera = test_camera();
+        let controller = EditorCameraController::from_camera(&camera);
+        let (width, height) = (1280.0, 720.0);
+        let aspect = width / height;
+        let ray = camera.screen_to_ray(aspect, width, height, 700.0, 300.0);
+        let focus_distance = 40.0;
+        let point = camera.position + ray.direction * focus_distance;
+        let world_per_pixel =
+            focus_distance * 2.0 * (FOV_Y_RADIANS * 0.5).tan() / height;
+
+        let mut camera = camera;
+        controller.pan(&mut camera, 12.0, -7.0, world_per_pixel);
+
+        let (x, y) = camera
+            .world_to_screen(aspect, width, height, point)
+            .expect("точка осталась перед камерой");
+        assert!((x - 712.0).abs() < 0.5, "захваченная точка уехала по X: {x}");
+        assert!((y - 293.0).abs() < 0.5, "захваченная точка уехала по Y: {y}");
+    }
+
+    #[test]
+    fn camera_position_clamps_height_and_radius() {
+        let low = clamp_camera_position(Vec3::new(10.0, 20.0, -5.0));
+        assert_eq!(low.z, MIN_CAMERA_HEIGHT);
+        let far = clamp_camera_position(Vec3::new(MAX_CAMERA_RADIUS * 2.0, 0.0, 100.0));
+        assert!(
+            far.length() <= MAX_CAMERA_RADIUS + 1e-3,
+            "радиус не ограничен: {:?}",
+            far
         );
     }
 

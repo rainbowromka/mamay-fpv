@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
-use crate::camera::{Camera, EditorCameraController, MoveKey};
+use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::mesh::axes_lines;
 use crate::renderer::{RenderError, Renderer};
 use crate::scene::{SceneDocument, SURFACE_Z, line_lift};
@@ -40,6 +40,23 @@ fn pointer_hit(
     let t = ray.horizontal_plane_intersection(SURFACE_Z)?;
     let point = ray.at(t);
     scene.contains_xy(point).then_some(point)
+}
+
+/// Расстояние от камеры до точки под указателем вдоль луча: пересечение
+/// с плоскостью XY без проверки границ сцены (колесо и pan работают и за
+/// краем карты); `None`, если луч не пересекает плоскость перед камерой.
+fn pointer_focus_distance(
+    camera: &Camera,
+    viewport: (u32, u32),
+    cursor: (f32, f32),
+) -> Option<f32> {
+    let (width, height) = viewport;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let aspect = width as f32 / height as f32;
+    let ray = camera.screen_to_ray(aspect, width as f32, height as f32, cursor.0, cursor.1);
+    ray.horizontal_plane_intersection(SURFACE_Z)
 }
 
 /// Формирует текст диагностики для заголовка окна: позиция и направление
@@ -254,6 +271,7 @@ impl ApplicationHandler for App {
                         controller.release_all();
                     }
                     window.set_cursor_visible(true);
+                    window.set_cursor(CursorIcon::Default);
                 }
             }
             WindowEvent::KeyboardInput {
@@ -305,6 +323,47 @@ impl ApplicationHandler for App {
                 }
                 window.set_cursor_visible(!looking);
             }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                let panning = self.is_focused && state == ElementState::Pressed;
+                if let Some(controller) = &mut self.controller {
+                    controller.is_panning = panning;
+                }
+                window.set_cursor(if panning {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::Default
+                });
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if !self.is_focused {
+                    return;
+                }
+                // Один шаг прокрутки — одна «линия»; пиксельные дельты
+                // мышей с плавным колесом приводятся к тем же линиям.
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(position) => (position.y / 120.0) as f32,
+                };
+                if lines == 0.0 {
+                    return;
+                }
+                let cursor = self.cursor_position;
+                if let (Some(controller), Some(renderer)) = (&self.controller, &mut self.renderer)
+                    && let Some(distance) = cursor.and_then(|cursor| {
+                        pointer_focus_distance(
+                            renderer.camera(),
+                            renderer.viewport_size(),
+                            cursor,
+                        )
+                    })
+                {
+                    controller.apply_zoom(renderer.camera_mut(), distance, lines);
+                }
+            }
             WindowEvent::Resized(size) => {
                 self.resize_renderer(event_loop, size.width, size.height);
                 if !self.is_occluded {
@@ -337,11 +396,19 @@ impl ApplicationHandler for App {
                     .map(|last| now.saturating_duration_since(last))
                     .unwrap_or(Duration::ZERO);
                 self.last_frame = Some(now);
-                if let Some(controller) = &self.controller {
+                let (width, height) = renderer.viewport_size();
+                // Расстояние до точки под курсором масштабирует скорость WASD.
+                let focus_distance = if width > 0 && height > 0 {
+                    self.cursor_position.and_then(|cursor| {
+                        pointer_focus_distance(renderer.camera(), (width, height), cursor)
+                    })
+                } else {
+                    None
+                };
+                if let Some(controller) = &mut self.controller {
+                    controller.set_focus_distance(focus_distance);
                     controller.update_camera(renderer.camera_mut(), dt);
                 }
-
-                let (width, height) = renderer.viewport_size();
                 if width > 0 && height > 0 {
                     let (text, marker) = diagnostics_text(
                         renderer.camera(),
@@ -381,7 +448,24 @@ impl ApplicationHandler for App {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && let Some(controller) = &mut self.controller
         {
-            controller.look(dx as f32, dy as f32);
+            if controller.is_panning {
+                // Сдвиг в метрах на пиксель из проекции на расстоянии фокуса:
+                // захваченная точка остаётся под курсором при любом удалении.
+                if let Some(renderer) = &mut self.renderer
+                    && let (Some(cursor), (width, height)) =
+                        (self.cursor_position, renderer.viewport_size())
+                    && width > 0
+                    && height > 0
+                    && let Some(distance) =
+                        pointer_focus_distance(renderer.camera(), (width, height), cursor)
+                {
+                    let world_per_pixel =
+                        distance * 2.0 * (FOV_Y_RADIANS * 0.5).tan() / height as f32;
+                    controller.pan(renderer.camera_mut(), dx as f32, dy as f32, world_per_pixel);
+                }
+            } else {
+                controller.look(dx as f32, dy as f32);
+            }
         }
     }
 }
@@ -484,6 +568,24 @@ mod tests {
         let scene = SceneDocument::new();
         let camera = overview_camera(&scene);
         assert_eq!(pointer_hit(&camera, &scene, (0, 0), (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn pointer_focus_distance_reaches_beyond_scene_bounds() {
+        // Колесо и pan работают и за краем карты: расстояние до плоскости
+        // считается без проверки границ, в отличие от pointer_hit.
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        let distance = pointer_focus_distance(&camera, VIEWPORT, (0.0, 0.0))
+            .expect("луч обзора пересекает плоскость XY");
+        assert!(distance > 1000.0, "расстояние слишком мало: {distance}");
+    }
+
+    #[test]
+    fn pointer_focus_distance_is_none_for_horizontal_view() {
+        // Камера смотрит строго по горизонтали: луч параллелен плоскости.
+        let camera = Camera::new(glam::Vec3::new(0.0, -5.0, 3.0), glam::Vec3::new(10.0, -5.0, 3.0));
+        assert_eq!(pointer_focus_distance(&camera, VIEWPORT, (640.0, 360.0)), None);
     }
 
     #[test]

@@ -11,6 +11,10 @@ use crate::scene::{MAX_GRID_VERTICES, SceneDocument};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Число сэмплов мультисэмпльного сглаживания поверхности и линий:
+/// убирает «зубчатость» и мерцание тонких линий сетки на краях пикселей.
+pub const MSAA_SAMPLES: u32 = 4;
+
 const SHADER_SOURCE: &str = include_str!("shaders/surface.wgsl");
 const LINES_SHADER_SOURCE: &str = include_str!("shaders/lines.wgsl");
 
@@ -120,6 +124,7 @@ pub struct Renderer {
     bind_group: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    msaa_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
 }
 
@@ -168,7 +173,8 @@ impl Renderer {
             None => (make_surface_config(&surface, &adapter, 1, 1)?, true),
         };
 
-        let depth_view = make_depth_view(&device, config.width, config.height);
+        let msaa_view = make_msaa_view(&device, config.width, config.height, config.format);
+        let depth_view = make_depth_view(&device, config.width, config.height, MSAA_SAMPLES);
 
         let scene = SceneDocument::new();
         let surface_vertices = scene.surface_vertices();
@@ -224,9 +230,10 @@ impl Renderer {
 
         let pipeline = create_pipeline(&device, &config, &bind_group_layout);
 
-        // Буфер статических линий выделяется с запасом под сетку с минимальным
-        // шагом 1 м на всю сцену плюс цветные оси; содержимое обновляется
-        // через `set_lines` при смене масштаба.
+        // Буфер статических линий выделяется с запасом под самую плотную
+        // сетку (шаг 1 м на всю сцену) плюс цветные оси; фактически сетка
+        // ограничена окном видимости вокруг камеры и занимает намного меньше.
+        // Содержимое обновляется через `set_lines` при смене масштаба или окна.
         let line_capacity = MAX_GRID_VERTICES + axes_lines(0.0).len();
         let line_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grid-axes-vertex-buffer"),
@@ -264,6 +271,7 @@ impl Renderer {
             bind_group,
             pipeline,
             line_pipeline,
+            msaa_view,
             depth_view,
         })
     }
@@ -274,7 +282,9 @@ impl Renderer {
                 self.config.width = width;
                 self.config.height = height;
                 self.surface.configure(&self.device, &self.config);
-                self.depth_view = make_depth_view(&self.device, width, height);
+                self.msaa_view =
+                    make_msaa_view(&self.device, width, height, self.config.format);
+                self.depth_view = make_depth_view(&self.device, width, height, MSAA_SAMPLES);
                 self.is_minimized = false;
             }
             None => {
@@ -306,7 +316,7 @@ impl Renderer {
     }
 
     /// Обновляет статические линии сцены (сетку и оси); вызывается при смене
-    /// масштаба, когда меняется шаг сетки. Буфер выделен с запасом под
+    /// масштаба или сдвиге окна видимости. Буфер выделен с запасом под
     /// максимальную сетку (шаг 1 м на всю сцену) плюс оси.
     pub fn set_lines(&mut self, lines: &[LineVertex]) {
         self.queue
@@ -355,9 +365,11 @@ impl Renderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    // Кадр рисуется в мультисэмпльную текстуру и разрешается
+                    // (resolve) в текстуру поверхности окна.
+                    view: &self.msaa_view,
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: Some(&view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(self.clear_color.to_wgpu()),
                         store: wgpu::StoreOp::Store,
@@ -429,7 +441,31 @@ fn make_surface_config(
     Ok(config)
 }
 
-fn make_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+fn make_msaa_view(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("msaa-color-texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn make_depth_view(device: &wgpu::Device, width: u32, height: u32, samples: u32) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth-texture"),
         size: wgpu::Extent3d {
@@ -438,7 +474,7 @@ fn make_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Text
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: samples,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -502,7 +538,10 @@ fn create_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            ..Default::default()
+        },
         multiview_mask: None,
         cache: None,
     })
@@ -536,7 +575,7 @@ fn create_line_pipeline(
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x3,
-                    1 => Float32x3,
+                    1 => Float32x4,
                 ],
             })],
         },
@@ -546,7 +585,9 @@ fn create_line_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: config.format,
-                blend: None,
+                // Прозрачность вершин смешивается с поверхностью:
+                // дальние линии сетки бледнеют, а не обрываются.
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -565,7 +606,10 @@ fn create_line_pipeline(
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            ..Default::default()
+        },
         multiview_mask: None,
         cache: None,
     })

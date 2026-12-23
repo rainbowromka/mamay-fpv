@@ -32,10 +32,74 @@ const GRID_MAJOR_COLOR: Vec3 = Vec3::new(0.52, 0.53, 0.58);
 /// Максимальное число вершин сетки: минимальный шаг 1 м на всю сцену.
 pub const MAX_GRID_VERTICES: usize = (2 * SCENE_HALF_EXTENT as usize + 1) * 4;
 
+/// Сетка строится в квадратном окне вокруг камеры: столько клеток по
+/// каждой оси от камеры, не больше; дальше сетка не генерируется вовсе.
+pub const GRID_VIEW_CELLS: f32 = 50.0;
+/// До этого расстояния (в клетках) линии непрозрачны; дальше прозрачность
+/// падает линейно до [`GRID_MIN_ALPHA`] на границе окна [`GRID_VIEW_CELLS`].
+pub const GRID_FADE_START_CELLS: f32 = 25.0;
+/// Прозрачность линий на самой дальней видимой клетке.
+pub const GRID_MIN_ALPHA: f32 = 0.15;
+/// Доля дистанции до камеры, добавляемая к приподнятию линии: держит
+/// линию выше погрешности глубины на скользящих углах вблизи поверхности.
+pub const LIFT_DISTANCE_FRACTION: f32 = 0.002;
+
 /// Приподнятие линий над поверхностью как доля шага сетки: устраняет
 /// «борьбу глубин» с поверхностью на любой дистанции обзора.
 pub fn line_lift(step: f32) -> f32 {
     step * 0.02
+}
+
+/// Прозрачность линии сетки на горизонтальном расстоянии `distance` от
+/// камеры: 1 вблизи, линейное падение до [`GRID_MIN_ALPHA`] на границе
+/// окна видимости (см. `GRID_FADE_START_CELLS` и `GRID_VIEW_CELLS`).
+pub fn grid_fade_alpha(distance: f32, step: f32) -> f32 {
+    let start = GRID_FADE_START_CELLS * step;
+    let end = GRID_VIEW_CELLS * step;
+    if distance <= start {
+        1.0
+    } else if distance >= end {
+        GRID_MIN_ALPHA
+    } else {
+        let t = (distance - start) / (end - start);
+        1.0 + (GRID_MIN_ALPHA - 1.0) * t
+    }
+}
+
+/// Прямоугольная область в плоскости XY: окно видимости сетки.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+impl Rect {
+    pub const fn new(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Self {
+        Self { min_x, min_y, max_x, max_y }
+    }
+
+    /// Квадрат с центром `(center_x, center_y)` и полушириной `half`.
+    pub fn square(center_x: f32, center_y: f32, half: f32) -> Self {
+        Self::new(center_x - half, center_y - half, center_x + half, center_y + half)
+    }
+
+    /// Пересечение областей; непересекающиеся области дают «пустой»
+    /// прямоугольник (см. [`Rect::is_empty`]).
+    pub fn intersect(&self, other: &Self) -> Self {
+        Self::new(
+            self.min_x.max(other.min_x),
+            self.min_y.max(other.min_y),
+            self.max_x.min(other.max_x),
+            self.max_y.min(other.max_y),
+        )
+    }
+
+    /// Не содержит ни одной точки с положительной площадью.
+    pub fn is_empty(&self) -> bool {
+        self.max_x <= self.min_x || self.max_y <= self.min_y
+    }
 }
 
 /// Документ сцены: границы карты и её исходное плоское содержимое.
@@ -73,6 +137,11 @@ impl SceneDocument {
         point.x.abs() <= self.half_extent && point.y.abs() <= self.half_extent
     }
 
+    /// Границы сцены в плоскости XY.
+    pub fn bounds_rect(&self) -> Rect {
+        Rect::square(0.0, 0.0, self.half_extent)
+    }
+
     /// Индексы плоской поверхности: два треугольника по четырём углам.
     pub const SURFACE_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
 
@@ -101,26 +170,63 @@ impl SceneDocument {
             .unwrap_or(GRID_STEP_LADDER[GRID_STEP_LADDER.len() - 1])
     }
 
-    /// Вершины линий сетки заданного шага, покрывающих сцену целиком.
-    /// Основные линии (через каждые [`GRID_MAJOR_EVERY`] шагов) ярче мелких;
-    /// все линии приподняты над поверхностью на [`line_lift`].
-    pub fn grid_lines(&self, step: f32) -> Vec<LineVertex> {
+    /// Вершины линий сетки шага `step` внутри области `region`
+    /// (пересекается с границами сцены): линии проводятся на кратных шагу
+    /// координатах, попадающих в область, и обрезаются её краями.
+    /// Основные линии (через каждые [`GRID_MAJOR_EVERY`] шагов) ярче мелких.
+    /// Каждая вершина приподнята над поверхностью не меньше [`line_lift`],
+    /// плюс доля дистанции до камеры против «борьбы глубин» на скользящих
+    /// углах, а прозрачность затухает с расстоянием (см. [`grid_fade_alpha`]):
+    /// дальние клетки полупрозрачные.
+    pub fn grid_lines(&self, step: f32, region: Rect, camera: Vec3) -> Vec<LineVertex> {
         debug_assert!(step >= 1.0, "шаг сетки меньше минимального шага буфера");
         debug_assert!(step <= self.half_extent, "шаг сетки больше сцены");
-        let extent = self.half_extent;
-        let z = line_lift(step);
-        let lines_per_direction = (self.size() / step) as usize + 1;
-        let mut vertices = Vec::with_capacity(lines_per_direction * 4);
-        for index in 0..lines_per_direction {
-            let offset = -extent + index as f32 * step;
-            let major = index % GRID_MAJOR_EVERY == 0;
-            let color = if major { GRID_MAJOR_COLOR } else { GRID_MINOR_COLOR };
-            // Линия вдоль X на фиксированной Y.
-            vertices.push(LineVertex::new(Vec3::new(-extent, offset, z), color));
-            vertices.push(LineVertex::new(Vec3::new(extent, offset, z), color));
-            // Линия вдоль Y на фиксированной X.
-            vertices.push(LineVertex::new(Vec3::new(offset, -extent, z), color));
-            vertices.push(LineVertex::new(Vec3::new(offset, extent, z), color));
+        let region = region.intersect(&self.bounds_rect());
+        if region.is_empty() {
+            return Vec::new();
+        }
+        let base_lift = line_lift(step);
+        let mut vertices = Vec::new();
+        let mut push_line = |start: Vec3, end: Vec3, color: Vec3| {
+            for point in [start, end] {
+                let offset = point - camera;
+                let horizontal = Vec2::new(offset.x, offset.y).length();
+                let z = base_lift.max(offset.length() * LIFT_DISTANCE_FRACTION);
+                let alpha = grid_fade_alpha(horizontal, step);
+                vertices.push(LineVertex::new(
+                    Vec3::new(point.x, point.y, z),
+                    color.extend(alpha),
+                ));
+            }
+        };
+        let major_color = |index: i64| {
+            if index.rem_euclid(GRID_MAJOR_EVERY as i64) == 0 {
+                GRID_MAJOR_COLOR
+            } else {
+                GRID_MINOR_COLOR
+            }
+        };
+        // Линии вдоль X на фиксированной Y.
+        let first = (region.min_y / step).ceil() as i64;
+        let last = (region.max_y / step).floor() as i64;
+        for index in first..=last {
+            let offset = index as f32 * step;
+            push_line(
+                Vec3::new(region.min_x, offset, 0.0),
+                Vec3::new(region.max_x, offset, 0.0),
+                major_color(index),
+            );
+        }
+        // Линии вдоль Y на фиксированной X.
+        let first = (region.min_x / step).ceil() as i64;
+        let last = (region.max_x / step).floor() as i64;
+        for index in first..=last {
+            let offset = index as f32 * step;
+            push_line(
+                Vec3::new(offset, region.min_y, 0.0),
+                Vec3::new(offset, region.max_y, 0.0),
+                major_color(index),
+            );
         }
         vertices
     }
@@ -194,46 +300,63 @@ mod tests {
     #[test]
     fn grid_covers_scene_on_ladder_steps() {
         let scene = SceneDocument::new();
+        // Камера высоко над центром: вершины далеко по горизонтали, но
+        // построение сетки от неё не зависит.
+        let camera = Vec3::new(0.0, 0.0, 10_000.0);
         for &step in &GRID_STEP_LADDER {
-            let grid = scene.grid_lines(step);
+            let grid = scene.grid_lines(step, scene.bounds_rect(), camera);
             let lines_per_direction = (scene.size() / step) as usize + 1;
             assert_eq!(grid.len(), lines_per_direction * 4);
             assert!(grid.len().is_multiple_of(2), "каждая линия должна состоять из двух вершин");
             for vertex in &grid {
-                assert_eq!(vertex.position.z, line_lift(step));
-                assert!(scene.contains_xy(vertex.position));
+                assert!(vertex.position[2] >= line_lift(step));
+                assert!(scene.contains_xy(Vec3::from_array(vertex.position)));
+                assert!((GRID_MIN_ALPHA..=1.0).contains(&vertex.color[3]));
                 // Одна из координат лежит на линии сетки (кратна шагу).
                 let on_grid = |value: f32| {
                     let rem = value.rem_euclid(step);
                     rem < 1e-4 || step - rem < 1e-4
                 };
                 assert!(
-                    on_grid(vertex.position.x) || on_grid(vertex.position.y),
+                    on_grid(vertex.position[0]) || on_grid(vertex.position[1]),
                     "вершина вне линий сетки: {:?}",
                     vertex.position
                 );
             }
-            // Основные линии ярче и идут через каждые GRID_MAJOR_EVERY шагов,
-            // начиная с края сцены (-2000 не обязано быть кратным 5 × шаг).
-            let major: Vec<&LineVertex> =
-                grid.iter().filter(|vertex| vertex.color == GRID_MAJOR_COLOR).collect();
-            let minor: Vec<&LineVertex> =
-                grid.iter().filter(|vertex| vertex.color == GRID_MINOR_COLOR).collect();
+            // Основные линии ярче мелких и идут через каждые
+            // GRID_MAJOR_EVERY шагов от начала координат.
+            let major: Vec<&LineVertex> = grid
+                .iter()
+                .filter(|vertex| {
+                    Vec3::from_array([vertex.color[0], vertex.color[1], vertex.color[2]])
+                        == GRID_MAJOR_COLOR
+                })
+                .collect();
+            let minor: Vec<&LineVertex> = grid
+                .iter()
+                .filter(|vertex| {
+                    Vec3::from_array([vertex.color[0], vertex.color[1], vertex.color[2]])
+                        == GRID_MINOR_COLOR
+                })
+                .collect();
             assert!(!major.is_empty(), "основные линии отсутствуют при шаге {step}");
             assert_eq!(major.len() + minor.len(), grid.len());
-            let major_luminance = major[0].color.x + major[0].color.y + major[0].color.z;
-            let minor_luminance = minor[0].color.x + minor[0].color.y + minor[0].color.z;
-            assert!(major_luminance > minor_luminance);
+            let luminance = |vertex: &LineVertex| vertex.color[0] + vertex.color[1] + vertex.color[2];
+            assert!(luminance(major[0]) > luminance(minor[0]));
             let expected_offsets: Vec<f32> = (0..)
-                .map(|k| -scene.half_extent + k as f32 * step * GRID_MAJOR_EVERY as f32)
+                .map(|k| k as f32 * step * GRID_MAJOR_EVERY as f32)
                 .take_while(|&offset| offset <= scene.half_extent + 1e-4)
                 .collect();
-            assert_eq!(major.len(), expected_offsets.len() * 4);
-            let matches_offset =
-                |value: f32| expected_offsets.iter().any(|&o| (value - o).abs() < 1e-3);
+            // Симметрично для отрицательных координат.
+            let expected_count = (expected_offsets.len() * 2 - 1) * 4;
+            assert_eq!(major.len(), expected_count);
+            let matches_offset = |value: f32| {
+                expected_offsets.iter().any(|&o| (value - o).abs() < 1e-3)
+                    || expected_offsets.iter().any(|&o| (value + o).abs() < 1e-3)
+            };
             for vertex in &major {
                 assert!(
-                    matches_offset(vertex.position.x) || matches_offset(vertex.position.y),
+                    matches_offset(vertex.position[0]) || matches_offset(vertex.position[1]),
                     "основная линия не совпадает с лестницей шагов: {:?}",
                     vertex.position
                 );
@@ -244,6 +367,84 @@ mod tests {
     #[test]
     fn finest_grid_fits_preallocated_buffer() {
         let scene = SceneDocument::new();
-        assert_eq!(scene.grid_lines(1.0).len(), MAX_GRID_VERTICES);
+        let camera = Vec3::new(0.0, 0.0, 100.0);
+        assert_eq!(scene.grid_lines(1.0, scene.bounds_rect(), camera).len(), MAX_GRID_VERTICES);
+    }
+
+    #[test]
+    fn grid_lines_stay_within_visible_region() {
+        let scene = SceneDocument::new();
+        let camera = Vec3::new(50.0, 50.0, 10.0);
+        let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let grid = scene.grid_lines(10.0, region, camera);
+        // Сетка 0…100 с шагом 10: 11 линий в каждом направлении.
+        assert_eq!(grid.len(), 11 * 4);
+        for vertex in &grid {
+            assert!((0.0..=100.0).contains(&vertex.position[0]), "{:?}", vertex.position);
+            assert!((0.0..=100.0).contains(&vertex.position[1]), "{:?}", vertex.position);
+        }
+    }
+
+    #[test]
+    fn grid_is_empty_outside_scene_bounds() {
+        let scene = SceneDocument::new();
+        let camera = Vec3::new(0.0, 0.0, 100.0);
+        let outside = Rect::new(5000.0, 5000.0, 6000.0, 6000.0);
+        assert!(scene.grid_lines(10.0, outside, camera).is_empty());
+    }
+
+    #[test]
+    fn grid_fade_alpha_is_monotonic_and_clamped() {
+        assert_eq!(grid_fade_alpha(0.0, 1.0), 1.0);
+        assert_eq!(grid_fade_alpha(GRID_FADE_START_CELLS, 1.0), 1.0);
+        assert_eq!(grid_fade_alpha(GRID_VIEW_CELLS, 1.0), GRID_MIN_ALPHA);
+        assert_eq!(grid_fade_alpha(10_000.0, 1.0), GRID_MIN_ALPHA);
+        let middle = grid_fade_alpha(37.5, 1.0);
+        assert!((middle - 0.575).abs() < 1e-4, "середина затухания: {middle}");
+        let mut previous = f32::INFINITY;
+        for meters in 0..=500 {
+            let alpha = grid_fade_alpha(meters as f32, 10.0);
+            assert!(alpha <= previous, "затухание не монотонно на {meters} м");
+            previous = alpha;
+        }
+    }
+
+    #[test]
+    fn grid_alpha_and_lift_grow_with_camera_distance() {
+        let scene = SceneDocument::new();
+        // Камера над углом области: ближний угол непрозрачный и низко
+        // приподнят, дальний — полупрозрачный и выше над поверхностью.
+        let camera = Vec3::new(0.0, 0.0, 100.0);
+        let region = Rect::new(0.0, 0.0, 50.0, 50.0);
+        let grid = scene.grid_lines(1.0, region, camera);
+        let near = grid
+            .iter()
+            .find(|vertex| Vec2::new(vertex.position[0], vertex.position[1]) == Vec2::ZERO)
+            .expect("вершина у камеры");
+        let far = grid
+            .iter()
+            .find(|vertex| Vec2::new(vertex.position[0], vertex.position[1]) == Vec2::splat(50.0))
+            .expect("вершина на дальнем углу");
+        assert!((near.color[3] - 1.0).abs() < 1e-6, "ближняя вершина прозрачна: {near:?}");
+        assert!(
+            (far.color[3] - GRID_MIN_ALPHA).abs() < 1e-6,
+            "дальняя вершина непрозрачна: {far:?}"
+        );
+        assert!(near.position[2] < far.position[2], "подъём не растёт с дистанцией");
+        assert!(near.position[2] >= line_lift(1.0));
+    }
+
+    #[test]
+    fn rect_intersect_clips_and_empties() {
+        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let b = Rect::new(5.0, -5.0, 15.0, 5.0);
+        assert_eq!(a.intersect(&b), Rect::new(5.0, 0.0, 10.0, 5.0));
+        assert!(!a.intersect(&b).is_empty());
+        let far = Rect::new(20.0, 20.0, 30.0, 30.0);
+        assert!(a.intersect(&far).is_empty());
+        // Сцена обрезает окно видимости своими границами.
+        let scene = SceneDocument::new();
+        let wide = Rect::new(-100_000.0, -100_000.0, 100_000.0, 100_000.0);
+        assert_eq!(scene.bounds_rect().intersect(&wide), scene.bounds_rect());
     }
 }

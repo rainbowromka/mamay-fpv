@@ -1,7 +1,7 @@
 /// Геометрические примитивы и проверки геометрии.
 ///
 /// XY — плоскость карты, Z — вертикальная ось вверх.
-use glam::Vec3;
+use glam::{Vec3, Vec4};
 
 /// Освещаемая вершина треугольника: позиция и нормаль.
 #[repr(C)]
@@ -11,17 +11,19 @@ pub struct Vertex {
     pub normal: Vec3,
 }
 
-/// Вершина разомкнутой линии: позиция и цвет (без освещения).
+/// Вершина разомкнутой линии: позиция и цвет RGBA (альфа задаёт
+/// прозрачность; смешивание включено в пайплайне линий). Поля — массивы,
+/// чтобы структура не содержала выравнивающего паддинга (требование Pod).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LineVertex {
-    pub position: Vec3,
-    pub color: Vec3,
+    pub position: [f32; 3],
+    pub color: [f32; 4],
 }
 
 impl LineVertex {
-    pub const fn new(position: Vec3, color: Vec3) -> Self {
-        Self { position, color }
+    pub fn new(position: Vec3, color: Vec4) -> Self {
+        Self { position: position.to_array(), color: color.to_array() }
     }
 }
 
@@ -41,25 +43,26 @@ const MARKER_COLOR: Vec3 = Vec3::new(1.0, 0.85, 0.15);
 pub fn axes_lines(lift_z: f32) -> [LineVertex; 6] {
     let origin = Vec3::new(0.0, 0.0, lift_z);
     [
-        LineVertex::new(origin, AXIS_X_COLOR),
-        LineVertex::new(Vec3::new(AXIS_LENGTH, 0.0, lift_z), AXIS_X_COLOR),
-        LineVertex::new(origin, AXIS_Y_COLOR),
-        LineVertex::new(Vec3::new(0.0, AXIS_LENGTH, lift_z), AXIS_Y_COLOR),
-        LineVertex::new(origin, AXIS_Z_COLOR),
-        LineVertex::new(Vec3::new(0.0, 0.0, lift_z + AXIS_LENGTH), AXIS_Z_COLOR),
+        LineVertex::new(origin, AXIS_X_COLOR.extend(1.0)),
+        LineVertex::new(Vec3::new(AXIS_LENGTH, 0.0, lift_z), AXIS_X_COLOR.extend(1.0)),
+        LineVertex::new(origin, AXIS_Y_COLOR.extend(1.0)),
+        LineVertex::new(Vec3::new(0.0, AXIS_LENGTH, lift_z), AXIS_Y_COLOR.extend(1.0)),
+        LineVertex::new(origin, AXIS_Z_COLOR.extend(1.0)),
+        LineVertex::new(Vec3::new(0.0, 0.0, lift_z + AXIS_LENGTH), AXIS_Z_COLOR.extend(1.0)),
     ]
 }
 
 /// Диагностический крест-маркер в точке попадания луча указателя.
 pub fn marker_lines(center: Vec3) -> [LineVertex; 6] {
     let half = Vec3::splat(MARKER_HALF_SIZE);
+    let color = MARKER_COLOR.extend(1.0);
     [
-        LineVertex::new(center - Vec3::new(half.x, 0.0, 0.0), MARKER_COLOR),
-        LineVertex::new(center + Vec3::new(half.x, 0.0, 0.0), MARKER_COLOR),
-        LineVertex::new(center - Vec3::new(0.0, half.y, 0.0), MARKER_COLOR),
-        LineVertex::new(center + Vec3::new(0.0, half.y, 0.0), MARKER_COLOR),
-        LineVertex::new(center - Vec3::new(0.0, 0.0, half.z), MARKER_COLOR),
-        LineVertex::new(center + Vec3::new(0.0, 0.0, half.z), MARKER_COLOR),
+        LineVertex::new(center - Vec3::new(half.x, 0.0, 0.0), color),
+        LineVertex::new(center + Vec3::new(half.x, 0.0, 0.0), color),
+        LineVertex::new(center - Vec3::new(0.0, half.y, 0.0), color),
+        LineVertex::new(center + Vec3::new(0.0, half.y, 0.0), color),
+        LineVertex::new(center - Vec3::new(0.0, 0.0, half.z), color),
+        LineVertex::new(center + Vec3::new(0.0, 0.0, half.z), color),
     ]
 }
 
@@ -126,10 +129,11 @@ mod tests {
             (4, 5, AXIS_Z_COLOR, Vec3::Z),
         ];
         for (start, end, color, axis) in pairs {
-            assert_eq!(axes[start].color, color);
-            assert_eq!(axes[end].color, color);
-            assert_eq!(axes[start].position, Vec3::new(0.0, 0.0, lift));
-            let delta = axes[end].position - axes[start].position;
+            assert_eq!(axes[start].color, color.extend(1.0).to_array());
+            assert_eq!(axes[end].color, color.extend(1.0).to_array());
+            assert_eq!(Vec3::from_array(axes[start].position), Vec3::new(0.0, 0.0, lift));
+            let delta = Vec3::from_array(axes[end].position)
+                - Vec3::from_array(axes[start].position);
             assert!((delta - axis * AXIS_LENGTH).length() < 1e-6);
         }
     }
@@ -138,11 +142,18 @@ mod tests {
     fn marker_is_centered_cross_with_expected_extent() {
         let center = Vec3::new(1.5, -2.5, 0.75);
         let marker = marker_lines(center);
-        let midpoint = |a: LineVertex, b: LineVertex| (a.position + b.position) * 0.5;
+        let midpoint = |a: LineVertex, b: LineVertex| {
+            (Vec3::from_array(a.position) + Vec3::from_array(b.position)) * 0.5
+        };
         for pair in marker.as_chunks::<2>().0 {
             assert_eq!(midpoint(pair[0], pair[1]), center);
-            assert!((pair[0].position - pair[1].position).length() > MARKER_HALF_SIZE);
+            assert!(
+                (Vec3::from_array(pair[0].position) - Vec3::from_array(pair[1].position))
+                    .length()
+                    > MARKER_HALF_SIZE
+            );
             assert_eq!(pair[0].color, pair[1].color);
+            assert_eq!(pair[0].color[3], 1.0);
         }
     }
 }

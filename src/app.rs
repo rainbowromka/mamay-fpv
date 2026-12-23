@@ -12,7 +12,7 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::mesh::axes_lines;
 use crate::renderer::{RenderError, Renderer};
-use crate::scene::{SceneDocument, SURFACE_Z, line_lift};
+use crate::scene::{GRID_VIEW_CELLS, Rect, SceneDocument, SURFACE_Z, line_lift};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -163,6 +163,9 @@ struct App {
     scene: SceneDocument,
     /// Шаг сетки, загруженный в GPU-буфер; `None` — до первой синхронизации.
     grid_step: Option<f32>,
+    /// Положение камеры в XY на момент последней постройки сетки:
+    /// окно видимости, затухание и подъём зависят от дистанции до камеры.
+    grid_anchor: Option<glam::Vec2>,
     is_occluded: bool,
     is_focused: bool,
     cursor_position: Option<(f32, f32)>,
@@ -185,21 +188,41 @@ impl App {
         }
     }
 
-    /// Перестраивает сетку и оси, если шаг сетки изменился с прошлого кадра:
-    /// шаг выбирается по высоте камеры, чтобы сетка оставалась читаемой
-    /// при любом масштабе.
+    /// Перестраивает сетку и оси, когда шаг сетки изменился или камера
+    /// уехала достаточно далеко от точки последней постройки: сетка
+    /// ограничена видимой областью и окном в [`GRID_VIEW_CELLS`] клеток
+    /// вокруг камеры, прозрачность затухает с расстоянием.
     fn sync_grid(&mut self) {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        let step = self.scene.grid_step_for_height(renderer.camera().position.z);
-        if self.grid_step == Some(step) {
+        let camera = *renderer.camera();
+        let step = self.scene.grid_step_for_height(camera.position.z);
+        let anchor = camera.position.truncate();
+        let moved = self
+            .grid_anchor
+            .map(|last| (anchor - last).length() >= step * 2.0)
+            .unwrap_or(true);
+        if self.grid_step == Some(step) && !moved {
             return;
         }
-        let mut lines = self.scene.grid_lines(step);
+        let reach = GRID_VIEW_CELLS * step;
+        let window = Rect::square(anchor.x, anchor.y, reach);
+        let (width, height) = renderer.viewport_size();
+        let region = if width > 0 && height > 0 {
+            let aspect = width as f32 / height as f32;
+            camera
+                .visible_ground_rect(aspect, SURFACE_Z)
+                .map(|visible| visible.intersect(&window))
+                .unwrap_or(window)
+        } else {
+            window
+        };
+        let mut lines = self.scene.grid_lines(step, region, camera.position);
         lines.extend_from_slice(&axes_lines(line_lift(step)));
         renderer.set_lines(&lines);
         self.grid_step = Some(step);
+        self.grid_anchor = Some(anchor);
     }
 }
 
@@ -243,6 +266,9 @@ impl ApplicationHandler for App {
         self.last_frame = None;
         self.is_occluded = false;
         self.is_focused = false;
+        // GPU-буферы пересоздадутся при возобновлении: сетку нужно загрузить заново.
+        self.grid_step = None;
+        self.grid_anchor = None;
     }
 
     fn window_event(

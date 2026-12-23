@@ -111,7 +111,14 @@ impl Camera {
     /// в f32 до десятков метров на километровом масштабе сцены.
     pub fn ndc_to_world_ray(&self, aspect: f32, x: f32, y: f32) -> crate::picking::Ray {
         let forward = (self.target - self.position).normalize();
-        let right = forward.cross(WORLD_UP).normalize();
+        // При взгляде строго вниз векторное произведение с мировым «верхом»
+        // вырождается — берём любой горизонтальный перпендикулярный базис.
+        let cross = forward.cross(WORLD_UP);
+        let right = if cross.length_squared() < 1e-8 {
+            Vec3::Y
+        } else {
+            cross.normalize()
+        };
         let up = right.cross(forward);
         let tan_half = (FOV_Y_RADIANS * 0.5).tan();
         let direction =
@@ -131,6 +138,33 @@ impl Camera {
         let ndc_x = 2.0 * x / width - 1.0;
         let ndc_y = 1.0 - 2.0 * y / height;
         self.ndc_to_world_ray(aspect, ndc_x, ndc_y)
+    }
+
+    /// Ограничивающий прямоугольник видимой области на плоскости
+    /// `z = plane_z`: лучи через углы кадра пересекаются с плоскостью;
+    /// угол, чей луч плоскости не достаёт (взгляд выше горизонта), берётся
+    /// на дистанции центрального луча. `None`, если взгляд ушёл в горизонт
+    /// и оценить область нечего.
+    pub fn visible_ground_rect(&self, aspect: f32, plane_z: f32) -> Option<crate::scene::Rect> {
+        let center_t = self
+            .ndc_to_world_ray(aspect, 0.0, 0.0)
+            .horizontal_plane_intersection(plane_z)?;
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (ndc_x, ndc_y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let ray = self.ndc_to_world_ray(aspect, ndc_x, ndc_y);
+            let t = ray
+                .horizontal_plane_intersection(plane_z)
+                .unwrap_or(center_t);
+            let point = ray.at(t);
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+        Some(crate::scene::Rect::new(min_x, min_y, max_x, max_y))
     }
 }
 
@@ -990,5 +1024,37 @@ mod tests {
         let screen_right = center.direction.cross(WORLD_UP).normalize();
         assert!(right.direction.dot(screen_right) > center.direction.dot(screen_right));
         assert!(up.direction.z > center.direction.z, "сдвиг вверх должен поднимать луч");
+    }
+
+    #[test]
+    fn visible_ground_rect_contains_scene_center_from_overview() {
+        let camera = overview_camera();
+        let rect = camera
+            .visible_ground_rect(VIEWPORT_ASPECT, 0.0)
+            .expect("обзорная камера видит плоскость");
+        assert!(rect.min_x < 0.0 && rect.max_x > 0.0, "центр вне области по X: {rect:?}");
+        assert!(rect.min_y < 0.0 && rect.max_y > 0.0, "центр вне области по Y: {rect:?}");
+    }
+
+    #[test]
+    fn visible_ground_rect_matches_frustum_geometry() {
+        // Камера строго над началом координат: область симметрична, а её
+        // полуширина равна высоте над плоскостью (за вычетом ближней
+        // плоскости, где начинается луч), умноженной на тангенс половины
+        // угла зрения.
+        let camera = Camera::new(Vec3::new(0.0, 0.0, 100.0), Vec3::ZERO);
+        let rect = camera.visible_ground_rect(1.0, 0.0).expect("камера смотрит вниз");
+        let half = (100.0 - NEAR_PLANE) * (FOV_Y_RADIANS * 0.5).tan();
+        assert!((rect.min_x + half).abs() < 1e-2, "min_x: {}", rect.min_x);
+        assert!((rect.max_x - half).abs() < 1e-2, "max_x: {}", rect.max_x);
+        assert!((rect.min_y + half).abs() < 1e-2, "min_y: {}", rect.min_y);
+        assert!((rect.max_y - half).abs() < 1e-2, "max_y: {}", rect.max_y);
+    }
+
+    #[test]
+    fn visible_ground_rect_is_none_for_horizontal_view() {
+        // Взгляд вдоль горизонтали: центральный луч не пересекает плоскость.
+        let camera = Camera::new(Vec3::new(0.0, -5.0, 3.0), Vec3::new(10.0, -5.0, 3.0));
+        assert_eq!(camera.visible_ground_rect(16.0 / 9.0, 0.0), None);
     }
 }

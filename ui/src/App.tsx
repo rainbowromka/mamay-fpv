@@ -7,6 +7,7 @@ import "./App.css";
 /// только состояние потока движка, переданное событием `engine-event`.
 type EngineState =
   | { kind: "starting" }
+  | { kind: "ready" }
   | { kind: "running" }
   | { kind: "scene-closed" }
   | { kind: "stopped" }
@@ -15,12 +16,14 @@ type EngineState =
 
 /// Сериализованное событие состояния движка из Rust (`EngineEvent`).
 type EngineEventPayload = {
-  type: "started" | "scene-window-closed" | "stopped" | "failed" | "panicked";
+  type: "ready" | "started" | "scene-window-closed" | "stopped" | "failed" | "panicked";
   message?: string;
 };
 
 function toState(payload: EngineEventPayload): EngineState {
   switch (payload.type) {
+    case "ready":
+      return { kind: "ready" };
     case "started":
       return { kind: "running" };
     case "scene-window-closed":
@@ -36,6 +39,7 @@ function toState(payload: EngineEventPayload): EngineState {
 
 const STATE_TEXT: Record<EngineState["kind"], string> = {
   starting: "Движок запускается…",
+  ready: "Движок готов — создаём сцену…",
   running: "Движок работает",
   "scene-closed": "Окно сцены закрыто — движок остановлен",
   stopped: "Движок остановлен",
@@ -48,6 +52,7 @@ function stateClass(state: EngineState): string {
     case "running":
       return "status status-ok";
     case "starting":
+    case "ready":
       return "status status-wait";
     case "scene-closed":
     case "stopped":
@@ -80,6 +85,14 @@ export default function App() {
         stop();
       } else {
         unlisten = stop;
+      }
+    });
+
+    // Панель отрисовалась: просим движок создать окно сцены. До этой
+    // команды движок живёт без окна и ждёт команд панели.
+    invoke("new_scene").catch((error) => {
+      if (!disposed) {
+        setState({ kind: "failed", message: String(error) });
       }
     });
     return () => {

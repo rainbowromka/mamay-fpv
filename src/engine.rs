@@ -19,13 +19,30 @@ use crate::app::{self, AppError};
 /// выполняются в `App::user_event` в потоке движка.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineCommand {
+    /// Создать окно сцены и GPU-ресурсы. Геометрия окна приходит от панели;
+    /// `None` — размеры по умолчанию. Повторная команда с созданным окном
+    /// только обновляет запомненную геометрию.
+    NewScene { geometry: Option<SceneWindowGeometry> },
     /// Корректно завершить цикл движка и его поток.
     Shutdown,
+}
+
+/// Прямоугольная область экрана в физических пикселях: начальная
+/// геометрия окна. `None` — размеры по умолчанию (диагностический
+/// запуск движка без панели).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneWindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// События состояния движка, которые панель показывает пользователю.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineEvent {
+    /// Цикл движка запущен и ждёт команд панели; окно сцены ещё не создано.
+    Ready,
     /// Движок инициализировал окно сцены и GPU-ресурсы.
     Started,
     /// Пользователь закрыл окно сцены: цикл движка завершается.
@@ -90,9 +107,11 @@ fn install_panic_hook() {
 }
 
 /// Создаёт поток движка. Поток строит цикл событий, отправляет
-/// `EventLoopProxy` в `proxy`-канал и запускает цикл рендеринга; все
-/// события состояния передаются через `sink`. Паника потока переводится
-/// в `EngineEvent::Panicked`, а незавершённого потока не остаётся.
+/// `EventLoopProxy` в `proxy`-канал, сообщает панели `Ready` и запускает
+/// цикл рендеринга; все события состояния передаются через `sink`. Окно
+/// сцены движок не создаёт: панель запрашивает его командой `NewScene`.
+/// Паника потока переводится в `EngineEvent::Panicked`, а незавершённого
+/// потока не остаётся.
 pub fn spawn_engine(
     sink: Arc<dyn Fn(EngineEvent) + Send + Sync>,
 ) -> std::io::Result<EngineSpawn> {
@@ -123,6 +142,7 @@ fn run_engine_thread(
         proxy_tx.send(proxy).map_err(|_| AppError::EventLoop(
             "панель закрылась до старта движка".to_owned(),
         ))?;
+        sink(EngineEvent::Ready);
         app::run_event_loop(event_loop, Some(&sink))
     }));
 
@@ -174,6 +194,25 @@ mod tests {
     }
 
     #[test]
+    fn new_scene_command_requests_scene_and_keeps_loop_running() {
+        let mut app = app::App::default();
+        let geometry = SceneWindowGeometry {
+            x: 380,
+            y: 0,
+            width: 1540,
+            height: 1040,
+        };
+        assert!(!app.apply_engine_command(&EngineCommand::NewScene {
+            geometry: Some(geometry),
+        }));
+        assert!(app.scene_requested());
+        assert_eq!(app.scene_window_geometry(), Some(geometry));
+        // Повторная команда не завершает цикл и обновляет геометрию.
+        assert!(!app.apply_engine_command(&EngineCommand::NewScene { geometry: None }));
+        assert_eq!(app.scene_window_geometry(), None);
+    }
+
+    #[test]
     fn scene_window_close_notifies_panel() {
         let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
@@ -190,6 +229,7 @@ mod tests {
     #[test]
     fn engine_events_are_comparable_for_panel_state() {
         assert_eq!(EngineEvent::Started, EngineEvent::Started);
+        assert_ne!(EngineEvent::Ready, EngineEvent::Started);
         assert_ne!(EngineEvent::Started, EngineEvent::Stopped);
         assert_eq!(
             EngineEvent::Panicked("тест".to_owned()),

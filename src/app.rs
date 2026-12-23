@@ -3,14 +3,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
-use crate::engine::{EngineCommand, EngineEvent};
+use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
 use crate::mesh::{axes_lines, selection_outline};
 use crate::raster;
 use crate::renderer::{RenderError, Renderer};
@@ -90,13 +90,24 @@ fn diagnostics_text(
     (text, hit)
 }
 
-fn window_attributes() -> WindowAttributes {
-    Window::default_attributes()
+fn window_attributes(geometry: Option<SceneWindowGeometry>) -> WindowAttributes {
+    let attributes = Window::default_attributes()
         .with_title(WINDOW_TITLE)
         .with_inner_size(LogicalSize::new(
             f64::from(INITIAL_WIDTH),
             f64::from(INITIAL_HEIGHT),
-        ))
+        ));
+    match geometry {
+        Some(SceneWindowGeometry {
+            x,
+            y,
+            width,
+            height,
+        }) => attributes
+            .with_position(PhysicalPosition::new(x, y))
+            .with_inner_size(PhysicalSize::new(width, height)),
+        None => attributes,
+    }
 }
 
 /// Сопоставляет физические клавиши клавишам перемещения камеры редактора.
@@ -185,8 +196,10 @@ pub fn run() -> Result<(), AppError> {
 }
 
 /// Запускает цикл движка на готовом цикле событий. `event_sink` получает
-/// события состояния (`Started`, `SceneWindowClosed` и другие) для панели;
-/// `None` — standalone-запуск без панели.
+/// события состояния (`Ready`, `Started`, `SceneWindowClosed` и другие) для
+/// панели; `None` — standalone-запуск без панели. Панельный запуск не
+/// создаёт окно сцены: оно появляется по команде `EngineCommand::NewScene`
+/// из отрисованной панели; standalone-запуск открывает сцену сразу.
 pub fn run_event_loop(
     event_loop: EventLoop<EngineCommand>,
     event_sink: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
@@ -195,6 +208,7 @@ pub fn run_event_loop(
         Some(sink) => App::with_event_sink(Arc::clone(sink)),
         None => App::default(),
     };
+    app.scene_requested = event_sink.is_none();
 
     event_loop
         .run_app(&mut app)
@@ -236,6 +250,11 @@ pub struct App {
     fatal_error: Option<AppError>,
     /// Приёмник событий состояния для панели; `None` в standalone-запуске.
     event_sink: Option<EventSink>,
+    /// Запрошено ли создание окна сцены. В standalone-запуске истинно сразу;
+    /// панельный запуск ждёт команды `EngineCommand::NewScene`.
+    scene_requested: bool,
+    /// Начальная геометрия окна сцены от панели; `None` — размеры по умолчанию.
+    scene_window_geometry: Option<SceneWindowGeometry>,
 }
 
 impl App {
@@ -258,8 +277,57 @@ impl App {
     /// цикл движка должен завершиться.
     pub(crate) fn apply_engine_command(&mut self, command: &EngineCommand) -> bool {
         match command {
+            EngineCommand::NewScene { geometry } => {
+                self.scene_window_geometry = *geometry;
+                self.scene_requested = true;
+                false
+            }
             EngineCommand::Shutdown => true,
         }
+    }
+
+    /// Запрошено ли создание окна сцены (команда панели или standalone).
+    #[cfg(test)]
+    pub(crate) fn scene_requested(&self) -> bool {
+        self.scene_requested
+    }
+
+    /// Геометрия окна сцены, запомненная последней командой `NewScene`.
+    #[cfg(test)]
+    pub(crate) fn scene_window_geometry(&self) -> Option<SceneWindowGeometry> {
+        self.scene_window_geometry
+    }
+
+    /// Создаёт окно сцены, GPU-ресурсы и контроллер камеры, затем сообщает
+    /// панели `Started`. Вызывается при первом `resumed` и по команде
+    /// `NewScene`, пока окно не создано.
+    fn create_scene_window(&mut self, event_loop: &ActiveEventLoop) {
+        let window = match event_loop.create_window(window_attributes(self.scene_window_geometry)) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.fail(event_loop, AppError::WindowCreation(error.to_string()));
+                return;
+            }
+        };
+
+        let renderer = match pollster::block_on(Renderer::new(
+            Arc::clone(&window),
+            event_loop.owned_display_handle(),
+        )) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                self.fail(event_loop, error.into());
+                return;
+            }
+        };
+
+        window.request_redraw();
+        self.is_focused = window.has_focus();
+        self.last_frame = Some(Instant::now());
+        self.controller = Some(EditorCameraController::from_camera(renderer.camera()));
+        self.renderer = Some(renderer);
+        self.window = Some(window);
+        self.emit(EngineEvent::Started);
     }
 
     /// Уведомляет панель о закрытии окна сцены; цикл завершается вызывающей
@@ -425,41 +493,22 @@ impl App {
 
 impl ApplicationHandler<EngineCommand> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if self.window.is_some() || !self.scene_requested {
             return;
         }
-
-        let window = match event_loop.create_window(window_attributes()) {
-            Ok(window) => Arc::new(window),
-            Err(error) => {
-                self.fail(event_loop, AppError::WindowCreation(error.to_string()));
-                return;
-            }
-        };
-
-        let renderer = match pollster::block_on(Renderer::new(
-            Arc::clone(&window),
-            event_loop.owned_display_handle(),
-        )) {
-            Ok(renderer) => renderer,
-            Err(error) => {
-                self.fail(event_loop, error.into());
-                return;
-            }
-        };
-
-        window.request_redraw();
-        self.is_focused = window.has_focus();
-        self.last_frame = Some(Instant::now());
-        self.controller = Some(EditorCameraController::from_camera(renderer.camera()));
-        self.renderer = Some(renderer);
-        self.window = Some(window);
-        self.emit(EngineEvent::Started);
+        self.create_scene_window(event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: EngineCommand) {
+        let create_scene = matches!(command, EngineCommand::NewScene { .. });
         if self.apply_engine_command(&command) {
             event_loop.exit();
+            return;
+        }
+        // Команда NewScene пришла до `resumed` или при неактивном окне:
+        // создаём сцену сразу, пока цикл активен.
+        if create_scene && self.window.is_none() {
+            self.create_scene_window(event_loop);
         }
     }
 
@@ -748,7 +797,7 @@ mod tests {
 
     #[test]
     fn window_attributes_use_expected_title_and_initial_size() {
-        let attributes = window_attributes();
+        let attributes = window_attributes(None);
         assert_eq!(attributes.title, WINDOW_TITLE);
         assert!(attributes.resizable);
         assert_eq!(
@@ -758,6 +807,27 @@ mod tests {
                 f64::from(INITIAL_HEIGHT),
             )))
         );
+        assert_eq!(attributes.position, None);
+    }
+
+    #[test]
+    fn window_attributes_apply_scene_geometry() {
+        let geometry = SceneWindowGeometry {
+            x: 380,
+            y: 0,
+            width: 1540,
+            height: 1040,
+        };
+        let attributes = window_attributes(Some(geometry));
+        assert_eq!(attributes.title, WINDOW_TITLE);
+        let Some(winit::dpi::Position::Physical(position)) = attributes.position else {
+            panic!("ожидается физическая позиция окна: {:?}", attributes.position);
+        };
+        assert_eq!((position.x, position.y), (380, 0));
+        let Some(winit::dpi::Size::Physical(size)) = attributes.inner_size else {
+            panic!("ожидается физический размер окна: {:?}", attributes.inner_size);
+        };
+        assert_eq!((size.width, size.height), (1540, 1040));
     }
 
     #[test]

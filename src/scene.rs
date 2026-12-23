@@ -4,6 +4,7 @@
 /// от GPU-ресурсов (см. `docs/AI.md`, раздел 7): рендерер лишь отображает
 /// его данные. XY — плоскость карты, Z — вертикальная ось вверх.
 use glam::{Vec2, Vec3};
+use std::path::PathBuf;
 
 use crate::mesh::{LineVertex, Vertex};
 
@@ -13,6 +14,11 @@ pub const SCENE_HALF_EXTENT: f32 = 2000.0;
 
 /// Высота исходной плоской поверхности (условный снег): Z = 0.
 pub const SURFACE_Z: f32 = 0.0;
+
+/// Высота растровых слоев над поверхностью: выше неё (глубина меньше —
+/// ближе к камере) и ниже любых приподнятых линий сетки (см. `line_lift`):
+/// сетка и рамки выбора рисуются поверх растров.
+pub const RASTER_Z: f32 = 0.01;
 
 /// Лестница допустимых шагов координатной сетки в метрах (1-2-5 × 10ⁿ).
 pub const GRID_STEP_LADDER: [f32; 11] = [
@@ -102,11 +108,74 @@ impl Rect {
     }
 }
 
-/// Документ сцены: границы карты и её исходное плоское содержимое.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Растровый слой: изображение, лежащее горизонтально над плоскостью XY.
+/// Границы задают прямоугольник на карте (в метрах), в который вписано
+/// изображение; высоту рельефа слой не меняет.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RasterLayer {
+    /// Отображаемое имя (по умолчанию — имя файла без расширения).
+    pub name: String,
+    /// Путь к исходному файлу; слой читается с диска, копия не хранится.
+    pub path: PathBuf,
+    /// Границы слоя в плоскости XY в метрах.
+    pub bounds: Rect,
+    /// Непрозрачность 0.0 (прозрачный) … 1.0 (непрозрачный).
+    pub opacity: f32,
+}
+
+impl RasterLayer {
+    /// Исходные границы нового слоя: изображение `image_width` × `image_height`
+    /// пикселей вписывается в квадрат шириной [`DEFAULT_RASTER_WIDTH`] м с
+    /// сохранением пропорций и центром в начале координат.
+    pub fn new(name: String, path: PathBuf, image_width: u32, image_height: u32) -> Self {
+        let (width, height) =
+            fit_rect_within(image_width, image_height, DEFAULT_RASTER_WIDTH);
+        Self {
+            name,
+            path,
+            bounds: Rect::new(-width * 0.5, -height * 0.5, width * 0.5, height * 0.5),
+            opacity: 1.0,
+        }
+    }
+
+    /// Прямоугольник с пропорциями изображения `width` × `height`, вписанный
+    /// в квадрат со стороной `max_side`: большая сторона равна `max_side`,
+    /// меньшая — пропорциональна.
+    pub fn fit_bounds(image_width: u32, image_height: u32, max_side: f32) -> Rect {
+        let (width, height) = fit_rect_within(image_width, image_height, max_side);
+        Rect::new(-width * 0.5, -height * 0.5, width * 0.5, height * 0.5)
+    }
+
+    /// Устанавливает непрозрачность, clamp'я значение в диапазон 0.0…1.0.
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = opacity.clamp(0.0, 1.0);
+    }
+
+    /// Для сортировки в списке: номер слоя (с 1) и имя.
+    pub fn list_label(&self, index: usize) -> String {
+        format!("{}. {}", index + 1, self.name)
+    }
+}
+
+/// Исходная ширина/высота растрового слоя на карте в метрах.
+pub const DEFAULT_RASTER_WIDTH: f32 = 1000.0;
+
+/// Стороны прямоугольника, в который вписано изображение `width` × `height`
+/// с сохранением пропорций (большая сторона равна `max_side`).
+fn fit_rect_within(width: u32, height: u32, max_side: f32) -> (f32, f32) {
+    let width = width.max(1) as f64;
+    let height = height.max(1) as f64;
+    let scale = f64::from(max_side) / width.max(height);
+    ((width * scale) as f32, (height * scale) as f32)
+}
+
+/// Документ сцены: границы карты, исходное плоское содержимое и слои.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SceneDocument {
     /// Половина размера сцены по X и Y в метрах.
     pub half_extent: f32,
+    /// Растровые слои в порядке добавления: нижние — раньше в списке.
+    pub raster_layers: Vec<RasterLayer>,
 }
 
 impl Default for SceneDocument {
@@ -116,9 +185,21 @@ impl Default for SceneDocument {
 }
 
 impl SceneDocument {
-    /// Новый документ с границами по умолчанию `-2000…2000` м по X и Y.
+    /// Новый документ с границами по умолчанию `-2000…2000` м по X и Y
+    /// и без растровых слоёв.
     pub const fn new() -> Self {
-        Self { half_extent: SCENE_HALF_EXTENT }
+        Self { half_extent: SCENE_HALF_EXTENT, raster_layers: Vec::new() }
+    }
+
+    /// Добавляет растровый слой; возвращает его индекс в списке.
+    pub fn add_raster_layer(&mut self, layer: RasterLayer) -> usize {
+        self.raster_layers.push(layer);
+        self.raster_layers.len() - 1
+    }
+
+    /// Удаляет слой по индексу; `None`, если индекс вне списка.
+    pub fn remove_raster_layer(&mut self, index: usize) -> Option<RasterLayer> {
+        (index < self.raster_layers.len()).then(|| self.raster_layers.remove(index))
     }
 
     /// Размер сцены по X и Y в метрах (4 × 4 км по умолчанию).
@@ -236,6 +317,7 @@ impl SceneDocument {
 mod tests {
     use super::*;
     use crate::mesh::{indices_are_valid, triangles_have_area};
+    use std::path::Path;
 
     #[test]
     fn default_document_covers_four_kilometers() {
@@ -435,8 +517,78 @@ mod tests {
     }
 
     #[test]
-    fn rect_intersect_clips_and_empties() {
-        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
+    fn new_document_has_no_raster_layers() {
+        let scene = SceneDocument::new();
+        assert!(scene.raster_layers.is_empty());
+    }
+
+    #[test]
+    fn raster_layer_default_bounds_preserve_aspect() {
+        let layer = RasterLayer::new(
+            "орто".to_owned(),
+            Path::new("ortho.png").to_path_buf(),
+            2000,
+            1000,
+        );
+        assert_eq!(layer.name, "орто");
+        assert_eq!(layer.path, Path::new("ortho.png"));
+        assert_eq!(layer.opacity, 1.0);
+        // Ширина — исходная 1000 м, высота пропорциональна (500 м), центр в нуле.
+        assert!((layer.bounds.max_x - layer.bounds.min_x - DEFAULT_RASTER_WIDTH).abs() < 1e-3);
+        assert!(
+            (layer.bounds.max_y - layer.bounds.min_y - DEFAULT_RASTER_WIDTH * 0.5).abs() < 1e-3
+        );
+        assert!((layer.bounds.min_x + layer.bounds.max_x).abs() < 1e-6);
+        assert!((layer.bounds.min_y + layer.bounds.max_y).abs() < 1e-6);
+        // Квадратное изображение даёт квадратные границы.
+        let square = RasterLayer::new("кв".to_owned(), Path::new("sq.png").to_path_buf(), 512, 512);
+        assert!(
+            (square.bounds.max_x - square.bounds.min_x - square.bounds.max_y + square.bounds.min_y)
+                .abs()
+                < 1e-3
+        );
+        // Вырожденные размеры не дают нулевой площади.
+        let degenerate = RasterLayer::new("пусто".to_owned(), Path::new("e.png").to_path_buf(), 0, 0);
+        assert!(!degenerate.bounds.is_empty());
+    }
+
+    #[test]
+    fn raster_layer_opacity_is_clamped() {
+        let mut layer =
+            RasterLayer::new("а".to_owned(), Path::new("a.png").to_path_buf(), 10, 10);
+        layer.set_opacity(1.5);
+        assert_eq!(layer.opacity, 1.0);
+        layer.set_opacity(-0.2);
+        assert_eq!(layer.opacity, 0.0);
+        layer.set_opacity(0.35);
+        assert_eq!(layer.opacity, 0.35);
+    }
+
+    #[test]
+    fn document_adds_and_removes_raster_layers_by_index() {
+        let mut scene = SceneDocument::new();
+        let first = scene.add_raster_layer(RasterLayer::new(
+            "первый".to_owned(),
+            Path::new("a.png").to_path_buf(),
+            100,
+            100,
+        ));
+        let second = scene.add_raster_layer(RasterLayer::new(
+            "второй".to_owned(),
+            Path::new("b.jpg").to_path_buf(),
+            100,
+            100,
+        ));
+        assert_eq!((first, second), (0, 1));
+        assert_eq!(scene.raster_layers.len(), 2);
+        assert_eq!(scene.remove_raster_layer(0).map(|layer| layer.name), Some("первый".to_owned()));
+        assert_eq!(scene.raster_layers[0].name, "второй");
+        assert_eq!(scene.remove_raster_layer(5), None);
+        assert_eq!(scene.raster_layers.len(), 1);
+    }
+
+    #[test]
+    fn rect_intersect_clips_and_empties() {        let a = Rect::new(0.0, 0.0, 10.0, 10.0);
         let b = Rect::new(5.0, -5.0, 15.0, 5.0);
         assert_eq!(a.intersect(&b), Rect::new(5.0, 0.0, 10.0, 5.0));
         assert!(!a.intersect(&b).is_empty());

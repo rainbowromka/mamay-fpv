@@ -7,6 +7,8 @@ description = "Редактор горного рельефа и FPV-симул�
 [dependencies]
 bytemuck = { version = "1.22", features = ["derive"] }
 glam = { version = "0.30", features = ["bytemuck"] }
+image = "0.25"
 pollster = "1.0.3"
+rfd = "0.15"
 wgpu = "31.0.1"
 winit = "0.30"

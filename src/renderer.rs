@@ -6,8 +6,11 @@ use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::camera::{Camera, FrameUniforms, LIGHT_DIRECTION};
-use crate::mesh::{LineVertex, Vertex, axes_lines, marker_lines};
-use crate::scene::{MAX_GRID_VERTICES, SceneDocument};
+use crate::mesh::{
+    LineVertex, RasterVertex, RASTER_INDICES, Vertex, axes_lines, marker_lines, raster_quad_vertices,
+};
+use crate::raster::DecodedImage;
+use crate::scene::{MAX_GRID_VERTICES, RASTER_Z, Rect, SceneDocument};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -17,6 +20,7 @@ pub const MSAA_SAMPLES: u32 = 4;
 
 const SHADER_SOURCE: &str = include_str!("shaders/surface.wgsl");
 const LINES_SHADER_SOURCE: &str = include_str!("shaders/lines.wgsl");
+const RASTER_SHADER_SOURCE: &str = include_str!("shaders/raster.wgsl");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameColor {
@@ -105,6 +109,14 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
+/// GPU-ресурсы одного растрового слоя: текстура с привязкой и квад
+/// с мировыми координатами границ. Создаются вместе со слоем документа
+/// и уничтожаются вместе с ним.
+struct GpuRaster {
+    bind_group: wgpu::BindGroup,
+    vertex_buffer: wgpu::Buffer,
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -120,8 +132,15 @@ pub struct Renderer {
     line_vertex_count: u32,
     marker_buffer: wgpu::Buffer,
     marker_vertex_count: u32,
+    selection_buffer: wgpu::Buffer,
+    selection_vertex_count: u32,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    raster_bind_group_layout: wgpu::BindGroupLayout,
+    raster_sampler: wgpu::Sampler,
+    raster_index_buffer: wgpu::Buffer,
+    raster_pipeline: wgpu::RenderPipeline,
+    rasters: Vec<GpuRaster>,
     pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     msaa_view: wgpu::TextureView,
@@ -251,6 +270,63 @@ impl Renderer {
 
         let line_pipeline = create_line_pipeline(&device, &config, &bind_group_layout);
 
+        // Растровые слои: текстура + сэмплер в group(1), рамка выбранного
+        // слоя рисуется тем же пайплайном линий, что и сетка (небольшой
+        // буфер на одну замкнутую рамку).
+        let raster_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("raster-bind-group-layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+
+        let raster_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("raster-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let raster_pipeline = create_raster_pipeline(
+            &device,
+            &config,
+            &bind_group_layout,
+            &raster_bind_group_layout,
+        );
+
+        let raster_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster-index-buffer"),
+            size: std::mem::size_of_val(&RASTER_INDICES) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&raster_index_buffer, 0, bytemuck::cast_slice(&RASTER_INDICES));
+
+        let selection_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("selection-outline-buffer"),
+            size: (std::mem::size_of::<LineVertex>() * selection_outline_capacity()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let aspect = config.width.max(1) as f32 / config.height.max(1) as f32;
         Ok(Self {
             surface,
@@ -267,8 +343,15 @@ impl Renderer {
             line_vertex_count: 0,
             marker_buffer,
             marker_vertex_count: 0,
+            selection_buffer,
+            selection_vertex_count: 0,
             uniform_buffer,
             bind_group,
+            raster_bind_group_layout,
+            raster_sampler,
+            raster_index_buffer,
+            raster_pipeline,
+            rasters: Vec::new(),
             pipeline,
             line_pipeline,
             msaa_view,
@@ -337,6 +420,105 @@ impl Renderer {
         }
     }
 
+    /// Показывает рамку выбранного растрового слоя; `None` прячет её.
+    pub fn set_selection(&mut self, lines: Option<[LineVertex; 8]>) {
+        match lines {
+            Some(lines) => {
+                self.queue
+                    .write_buffer(&self.selection_buffer, 0, bytemuck::cast_slice(&lines));
+                self.selection_vertex_count = lines.len() as u32;
+            }
+            None => self.selection_vertex_count = 0,
+        }
+    }
+
+    /// Предел размера текстуры GPU; изображения больше уменьшаются (см.
+    /// `raster::fit_image`) до загрузки в `add_raster`.
+    pub fn max_texture_dimension(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
+    /// Загружает изображение слоя в текстуру и добавляет GPU-ресурсы в конец
+    /// списка; индекс совпадает с индексом слоя в документе сцены.
+    pub fn add_raster(&mut self, image: &DecodedImage, bounds: Rect, opacity: f32) {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("raster-texture"),
+            size: wgpu::Extent3d {
+                width: image.width,
+                height: image.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // sRGB: GPU сам переводит пиксели в линейное пространство.
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &image.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * image.width),
+                rows_per_image: Some(image.height),
+            },
+            wgpu::Extent3d {
+                width: image.width,
+                height: image.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("raster-bind-group"),
+            layout: &self.raster_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.raster_sampler),
+                },
+            ],
+        });
+
+        let vertices = raster_quad_vertices(bounds, RASTER_Z, opacity);
+        let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("raster-vertex-buffer"),
+            size: std::mem::size_of_val(&vertices) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+
+        self.rasters.push(GpuRaster { bind_group, vertex_buffer });
+    }
+
+    /// Удаляет GPU-ресурсы слоя по индексу документа; `None`, если индекса нет.
+    pub fn remove_raster(&mut self, index: usize) -> bool {
+        if index < self.rasters.len() {
+            self.rasters.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Число загруженных растровых слоев (совпадает с документом сцены).
+    pub fn raster_count(&self) -> usize {
+        self.rasters.len()
+    }
+
     pub fn render(&mut self) -> Result<(), RenderError> {
         if self.is_minimized {
             return Ok(());
@@ -394,9 +576,29 @@ impl Renderer {
             pass.set_index_buffer(self.surface_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
             pass.draw_indexed(0..self.surface_index_count, 0, 0..1);
 
+            // Растровые слои поверх поверхности, под сеткой: глубина не
+            // пишется (наложение полупрозрачных слоёв по порядку списка).
+            if !self.rasters.is_empty() {
+                pass.set_pipeline(&self.raster_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_index_buffer(
+                    self.raster_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                for raster in &self.rasters {
+                    pass.set_bind_group(1, &raster.bind_group, &[]);
+                    pass.set_vertex_buffer(0, raster.vertex_buffer.slice(..));
+                    pass.draw_indexed(0..RASTER_INDICES.len() as u32, 0, 0..1);
+                }
+            }
+
             pass.set_pipeline(&self.line_pipeline);
             pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
             pass.draw(0..self.line_vertex_count, 0..1);
+            if self.selection_vertex_count > 0 {
+                pass.set_vertex_buffer(0, self.selection_buffer.slice(..));
+                pass.draw(0..self.selection_vertex_count, 0..1);
+            }
             if self.marker_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.marker_buffer.slice(..));
                 pass.draw(0..self.marker_vertex_count, 0..1);
@@ -535,6 +737,80 @@ fn create_pipeline(
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(true),
             depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLES,
+            ..Default::default()
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Ёмкость буфера рамки выбора в вершинах: одна замкнутая рамка.
+fn selection_outline_capacity() -> usize {
+    8
+}
+
+fn create_raster_pipeline(
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+    frame_bind_group_layout: &wgpu::BindGroupLayout,
+    raster_bind_group_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("raster-shader"),
+        source: wgpu::ShaderSource::Wgsl(RASTER_SHADER_SOURCE.into()),
+    });
+
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("raster-pipeline-layout"),
+        bind_group_layouts: &[Some(frame_bind_group_layout), Some(raster_bind_group_layout)],
+        immediate_size: 0,
+    });
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("raster-pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<RasterVertex>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3,
+                    1 => Float32x2,
+                    2 => Float32x4,
+                ],
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: config.format,
+                // Прозрачность слоя: альфа вершин (непрозрачность слоя)
+                // умножается на альфу текстуры.
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Back),
+            ..Default::default()
+        },
+        // Глубина не пишется: слои накладываются друг на друга в порядке
+        // списка, а сетка (выше по Z, LessEqual) рисуется поверх растров.
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

@@ -27,6 +27,61 @@ impl LineVertex {
     }
 }
 
+/// Вершина текстурированного квада растрового слоя: позиция, текстурные
+/// координаты и цвет RGBA (альфа — непрозрачность слоя). Поля — массивы,
+/// чтобы структура не содержала выравнивающего паддинга (требование Pod).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct RasterVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub color: [f32; 4],
+}
+
+impl RasterVertex {
+    pub fn new(position: Vec3, uv: (f32, f32), color: Vec4) -> Self {
+        Self { position: position.to_array(), uv: [uv.0, uv.1], color: color.to_array() }
+    }
+}
+
+/// Индексы квада растрового слоя: два треугольника по четырём углам.
+pub const RASTER_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+/// Цвет рамки выделенного растрового слоя.
+const SELECTION_COLOR: Vec3 = Vec3::new(1.0, 0.75, 0.10);
+
+/// Вершины горизонтального квада слоя в границах `bounds` на высоте `z`.
+/// Изображение читается построчно сверху вниз (первый пиксель — левый верх),
+/// поэтому текстурная координата v = 0 соответствует дальней от оси X
+/// стороне `max_y`, а v = 1 — ближней `min_y`: изображение не перевёрнуто.
+pub fn raster_quad_vertices(bounds: crate::scene::Rect, z: f32, opacity: f32) -> [RasterVertex; 4] {
+    let color = Vec4::new(1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0));
+    [
+        RasterVertex::new(Vec3::new(bounds.min_x, bounds.min_y, z), (0.0, 1.0), color),
+        RasterVertex::new(Vec3::new(bounds.max_x, bounds.min_y, z), (1.0, 1.0), color),
+        RasterVertex::new(Vec3::new(bounds.max_x, bounds.max_y, z), (1.0, 0.0), color),
+        RasterVertex::new(Vec3::new(bounds.min_x, bounds.max_y, z), (0.0, 0.0), color),
+    ]
+}
+
+/// Замкнутая рамка по границам прямоугольника на высоте `z`: подсветка
+/// выбранного растрового слоя (четыре сегмента по два конца).
+pub fn selection_outline(bounds: crate::scene::Rect, z: f32) -> [LineVertex; 8] {
+    let color = SELECTION_COLOR.extend(1.0);
+    let corners = [
+        Vec3::new(bounds.min_x, bounds.min_y, z),
+        Vec3::new(bounds.max_x, bounds.min_y, z),
+        Vec3::new(bounds.max_x, bounds.max_y, z),
+        Vec3::new(bounds.min_x, bounds.max_y, z),
+    ];
+    let mut lines = [LineVertex::new(Vec3::ZERO, color); 8];
+    for index in 0..4 {
+        lines[index * 2] = LineVertex::new(corners[index], color);
+        lines[index * 2 + 1] = LineVertex::new(corners[(index + 1) % 4], color);
+    }
+    lines
+}
+
 /// Длина цветных полуосей координат в метрах.
 pub const AXIS_LENGTH: f32 = 3.0;
 /// Половина размера диагностического маркера точки попадания луча.
@@ -100,6 +155,65 @@ mod tests {
             Vertex { position: Vec3::new(0.0, 1.0, 0.0), normal },
         ];
         (vertices, [0, 1, 2, 0, 2, 3])
+    }
+
+    #[test]
+    fn raster_quad_maps_image_top_to_far_side() {
+        let bounds = crate::scene::Rect::new(-100.0, -50.0, 100.0, 50.0);
+        let quad = raster_quad_vertices(bounds, 0.01, 0.8);
+        assert_eq!(quad.len(), 4);
+        assert!(indices_are_valid(&RASTER_INDICES, quad.len()));
+        // Углы квада совпадают с границами.
+        assert_eq!(Vec3::from_array(quad[0].position), Vec3::new(-100.0, -50.0, 0.01));
+        assert_eq!(Vec3::from_array(quad[1].position), Vec3::new(100.0, -50.0, 0.01));
+        assert_eq!(Vec3::from_array(quad[2].position), Vec3::new(100.0, 50.0, 0.01));
+        assert_eq!(Vec3::from_array(quad[3].position), Vec3::new(-100.0, 50.0, 0.01));
+        // Верх изображения (v = 0) — у дальней стороны max_y, низ (v = 1) — у min_y.
+        assert_eq!(quad[0].uv, [0.0, 1.0]);
+        assert_eq!(quad[1].uv, [1.0, 1.0]);
+        assert_eq!(quad[2].uv, [1.0, 0.0]);
+        assert_eq!(quad[3].uv, [0.0, 0.0]);
+        // Альфа-компонент равен непрозрачности слоя, RGB не искажены.
+        for vertex in quad {
+            assert_eq!(vertex.color[3], 0.8);
+            assert_eq!(&vertex.color[0..3], &[1.0, 1.0, 1.0]);
+        }
+        // Обводка: нормаль +Z, обход против часовой смотря сверху (не отсекается).
+        let area_check = triangles_have_area(
+            &[
+                Vertex { position: Vec3::from_array(quad[0].position), normal: Vec3::Z },
+                Vertex { position: Vec3::from_array(quad[1].position), normal: Vec3::Z },
+                Vertex { position: Vec3::from_array(quad[2].position), normal: Vec3::Z },
+                Vertex { position: Vec3::from_array(quad[3].position), normal: Vec3::Z },
+            ],
+            &RASTER_INDICES,
+        );
+        assert!(area_check);
+    }
+
+    #[test]
+    fn selection_outline_is_closed_loop_over_bounds() {
+        let bounds = crate::scene::Rect::new(-10.0, -20.0, 30.0, 40.0);
+        let outline = selection_outline(bounds, 0.5);
+        assert_eq!(outline.len(), 8);
+        // Каждый сегмент замыкается на следующий: конец = началу следующего,
+        // последний замыкается на первый.
+        for pair in outline.as_chunks::<2>().0 {
+            assert_eq!(pair[0].color, pair[1].color);
+            assert_eq!(pair[0].color[3], 1.0);
+        }
+        for index in 0..4 {
+            let end = Vec3::from_array(outline[index * 2 + 1].position);
+            let next = Vec3::from_array(outline[(index * 2 + 2) % 8].position);
+            assert_eq!(end, next, "рамка не замкнута в сегменте {index}");
+        }
+        for vertex in outline {
+            assert!((vertex.position[2] - 0.5).abs() < 1e-6);
+            assert!(
+                (vertex.position[0] == -10.0 || vertex.position[0] == 30.0)
+                    || (vertex.position[1] == -20.0 || vertex.position[1] == 40.0)
+            );
+        }
     }
 
     #[test]

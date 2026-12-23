@@ -10,9 +10,12 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
-use crate::mesh::axes_lines;
+use crate::mesh::{axes_lines, selection_outline};
+use crate::raster;
 use crate::renderer::{RenderError, Renderer};
-use crate::scene::{GRID_VIEW_CELLS, Rect, SceneDocument, SURFACE_Z, line_lift};
+use crate::scene::{
+    GRID_VIEW_CELLS, RASTER_Z, RasterLayer, Rect, SceneDocument, SURFACE_Z, line_lift,
+};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -112,6 +115,34 @@ fn is_boost_key(code: KeyCode) -> bool {
     matches!(code, KeyCode::ShiftLeft | KeyCode::ShiftRight)
 }
 
+/// Дополнение заголовка окна со списком растровых слоёв: имена через
+/// запятую, выбранный слой в квадратных скобках; пустой список — пустая строка.
+fn layers_summary(scene: &SceneDocument, selected: Option<usize>) -> String {
+    if scene.raster_layers.is_empty() {
+        return String::new();
+    }
+    let names = scene
+        .raster_layers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| {
+            let label = layer.list_label(index);
+            if Some(index) == selected {
+                format!("[{label}]")
+            } else {
+                label
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" | слои: {names}")
+}
+
+/// Дополнение заголовка окна с сообщением об ошибке импорта.
+fn status_suffix(status: Option<&str>) -> String {
+    status.map(|text| format!(" | ⚠ {text}")).unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppError {
     EventLoop(String),
@@ -166,6 +197,13 @@ struct App {
     /// Положение камеры в XY на момент последней постройки сетки:
     /// окно видимости, затухание и подъём зависят от дистанции до камеры.
     grid_anchor: Option<glam::Vec2>,
+    /// Выбранный растровый слой (индекс в `scene.raster_layers`).
+    selected_layer: Option<usize>,
+    /// Последнее состояние рамки выбора, загруженное в GPU: индекс и границы
+    /// слоя; пересчитывается, только когда выбор или границы изменились.
+    selection_bounds: Option<(usize, Rect)>,
+    /// Сообщение о последней ошибке импорта растра (показывается в заголовке).
+    status_message: Option<String>,
     is_occluded: bool,
     is_focused: bool,
     cursor_position: Option<(f32, f32)>,
@@ -224,6 +262,108 @@ impl App {
         self.grid_step = Some(step);
         self.grid_anchor = Some(anchor);
     }
+
+    /// Спрашивает файл PNG/JPG в диалоге, декодирует его и добавляет слой
+    /// в документ и GPU. Отмена диалога — тихий выход; битый или
+    /// отсутствующий файл — сообщение в заголовке окна без аварии.
+    fn import_raster(&mut self) {
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
+        };
+        // Диалог блокирует цикл событий: окно «замерзает» на время выбора —
+        // допустимо для редактора при однократном импорте.
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Импортировать растровый слой")
+            .add_filter("Изображения PNG/JPG", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let image = match raster::load_raster(&path) {
+            Ok(image) => image,
+            Err(error) => {
+                eprintln!("{error}");
+                self.status_message = Some(error.to_string());
+                return;
+            }
+        };
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let fitted = raster::fit_image(&image, renderer.max_texture_dimension());
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "слой".to_owned());
+        let index = self.scene.add_raster_layer(RasterLayer::new(
+            name,
+            path,
+            image.width,
+            image.height,
+        ));
+        let layer = &self.scene.raster_layers[index];
+        renderer.add_raster(&fitted, layer.bounds, layer.opacity);
+        debug_assert_eq!(
+            renderer.raster_count(),
+            self.scene.raster_layers.len(),
+            "GPU-слои рассинхронизированы с документом"
+        );
+        self.selected_layer = Some(index);
+        self.status_message = None;
+        window.request_redraw();
+    }
+
+    /// Переключает выбранный слой по кругу: `direction` 1 — вперёд,
+    /// -1 — назад; пустой список выбора не меняет.
+    fn cycle_selection(&mut self, direction: i64) {
+        let count = self.scene.raster_layers.len();
+        if count == 0 {
+            return;
+        }
+        self.selected_layer = Some(match self.selected_layer {
+            None if direction >= 0 => 0,
+            None => count - 1,
+            Some(index) => (index as i64 + direction).rem_euclid(count as i64) as usize,
+        });
+    }
+
+    /// Удаляет выбранный слой из документа и GPU; выбор переходит
+    /// к соседнему слою, список пустеет — выбор сбрасывается.
+    fn delete_selected_layer(&mut self) {
+        let Some(index) = self.selected_layer else {
+            return;
+        };
+        if self.scene.remove_raster_layer(index).is_none() {
+            return;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
+        }
+        let count = self.scene.raster_layers.len();
+        self.selected_layer = if count == 0 {
+            None
+        } else {
+            Some(index.min(count - 1))
+        };
+    }
+
+    /// Обновляет рамку выбранного слоя в GPU, когда выбор или границы слоя
+    /// изменились с прошлой загрузки; `None` прячет рамку.
+    fn sync_selection(&mut self) {
+        let current = self
+            .selected_layer
+            .filter(|&index| index < self.scene.raster_layers.len())
+            .map(|index| (index, self.scene.raster_layers[index].bounds));
+        if self.selection_bounds == current {
+            return;
+        }
+        self.selection_bounds = current;
+        let outline = current.map(|(_, bounds)| selection_outline(bounds, RASTER_Z * 2.0));
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_selection(outline);
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -266,9 +406,11 @@ impl ApplicationHandler for App {
         self.last_frame = None;
         self.is_occluded = false;
         self.is_focused = false;
-        // GPU-буферы пересоздадутся при возобновлении: сетку нужно загрузить заново.
+        // GPU-буферы пересоздадутся при возобновлении: сетку и рамку выбора
+        // нужно загрузить заново.
         self.grid_step = None;
         self.grid_anchor = None;
+        self.selection_bounds = None;
     }
 
     fn window_event(
@@ -320,22 +462,30 @@ impl ApplicationHandler for App {
                     if let Some(controller) = &mut self.controller {
                         controller.set_boost(pressed);
                     }
-                } else if pressed
-                    && code == KeyCode::KeyF
-                    && let (Some(controller), Some(renderer)) =
-                        (&mut self.controller, &mut self.renderer)
-                {
-                    let (width, height) = renderer.viewport_size();
-                    let aspect = if width > 0 && height > 0 {
-                        width as f32 / height as f32
-                    } else {
-                        1.0
-                    };
-                    controller.frame_scene(
-                        renderer.camera_mut(),
-                        self.scene.bounding_radius(),
-                        aspect,
-                    );
+                } else if pressed {
+                    match code {
+                        KeyCode::KeyF
+                            if let (Some(controller), Some(renderer)) =
+                                (&mut self.controller, &mut self.renderer) =>
+                        {
+                            let (width, height) = renderer.viewport_size();
+                            let aspect = if width > 0 && height > 0 {
+                                width as f32 / height as f32
+                            } else {
+                                1.0
+                            };
+                            controller.frame_scene(
+                                renderer.camera_mut(),
+                                self.scene.bounding_radius(),
+                                aspect,
+                            );
+                        }
+                        KeyCode::KeyI => self.import_raster(),
+                        KeyCode::PageDown => self.cycle_selection(1),
+                        KeyCode::PageUp => self.cycle_selection(-1),
+                        KeyCode::Delete => self.delete_selected_layer(),
+                        _ => {}
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -411,6 +561,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 self.sync_grid();
+                self.sync_selection();
 
                 let Some(renderer) = &mut self.renderer else {
                     return;
@@ -443,9 +594,12 @@ impl ApplicationHandler for App {
                         self.cursor_position,
                     );
                     renderer.set_marker(marker);
-                    if text != self.diagnostics_text {
-                        window.set_title(&text);
-                        self.diagnostics_text = text;
+                    let mut title = text;
+                    title.push_str(&layers_summary(&self.scene, self.selected_layer));
+                    title.push_str(&status_suffix(self.status_message.as_deref()));
+                    if title != self.diagnostics_text {
+                        window.set_title(&title);
+                        self.diagnostics_text = title;
                     }
                 }
 
@@ -537,6 +691,96 @@ mod tests {
         let message = error.to_string();
         assert!(message.starts_with("Ошибка графики:"));
         assert!(message.contains("графическое устройство"));
+    }
+
+    #[test]
+    fn layers_summary_lists_names_and_marks_selection() {
+        let mut scene = SceneDocument::new();
+        assert_eq!(layers_summary(&scene, None), "");
+        scene.add_raster_layer(RasterLayer::new(
+            "орто".to_owned(),
+            std::path::Path::new("a.png").to_path_buf(),
+            100,
+            100,
+        ));
+        scene.add_raster_layer(RasterLayer::new(
+            "карта".to_owned(),
+            std::path::Path::new("b.jpg").to_path_buf(),
+            100,
+            100,
+        ));
+        let summary = layers_summary(&scene, None);
+        assert!(summary.starts_with(" | слои: "));
+        assert!(summary.contains("1. орто"));
+        assert!(summary.contains("2. карта"));
+        assert!(!summary.contains('['));
+        let selected = layers_summary(&scene, Some(1));
+        assert!(selected.contains("[2. карта]"), "выбор не выделен: {selected}");
+        assert!(selected.contains("1. орто,"));
+    }
+
+    #[test]
+    fn status_suffix_wraps_message_only_when_present() {
+        assert_eq!(status_suffix(None), "");
+        assert_eq!(status_suffix(Some("битый файл")), " | ⚠ битый файл");
+    }
+
+    #[test]
+    fn cycle_selection_walks_layers_in_a_ring() {
+        let mut app = App::default();
+        // Пустой список: выбор не появляется.
+        app.cycle_selection(1);
+        assert_eq!(app.selected_layer, None);
+        for name in ["а", "б", "в"] {
+            app.scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                std::path::Path::new("x.png").to_path_buf(),
+                10,
+                10,
+            ));
+        }
+        app.cycle_selection(1);
+        assert_eq!(app.selected_layer, Some(0));
+        app.cycle_selection(1);
+        assert_eq!(app.selected_layer, Some(1));
+        app.cycle_selection(-1);
+        assert_eq!(app.selected_layer, Some(0));
+        // Шаг назад с нуля уходит в конец списка.
+        app.cycle_selection(-1);
+        assert_eq!(app.selected_layer, Some(2));
+        // Шаг вперёд с конца — в начало.
+        app.cycle_selection(1);
+        assert_eq!(app.selected_layer, Some(0));
+    }
+
+    #[test]
+    fn delete_selected_layer_shifts_selection_and_clears_when_empty() {
+        let mut app = App::default();
+        // Без выбора — ничего не происходит.
+        app.delete_selected_layer();
+        assert!(app.scene.raster_layers.is_empty());
+        for name in ["а", "б", "в"] {
+            app.scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                std::path::Path::new("x.png").to_path_buf(),
+                10,
+                10,
+            ));
+        }
+        app.selected_layer = Some(2);
+        app.delete_selected_layer();
+        assert_eq!(app.scene.raster_layers.len(), 2);
+        // Выбор остался на последнем месте (бывший «в» ушёл, теперь там «б»).
+        assert_eq!(app.selected_layer, Some(1));
+        assert_eq!(app.scene.raster_layers[1].name, "б");
+        app.selected_layer = Some(0);
+        app.delete_selected_layer();
+        assert_eq!(app.scene.raster_layers.len(), 1);
+        // Выбор сдвинулся на оставшийся слой.
+        assert_eq!(app.selected_layer, Some(0));
+        app.delete_selected_layer();
+        assert!(app.scene.raster_layers.is_empty());
+        assert_eq!(app.selected_layer, None);
     }
 
     #[test]

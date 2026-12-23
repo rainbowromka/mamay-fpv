@@ -10,8 +10,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::camera::{Camera, EditorCameraController, MoveKey};
-use crate::mesh::cube_bounds;
+use crate::mesh::axes_lines;
 use crate::renderer::{RenderError, Renderer};
+use crate::scene::{SceneDocument, SURFACE_Z, line_lift};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -21,30 +22,31 @@ pub fn should_render(is_occluded: bool, is_minimized: bool) -> bool {
     !is_occluded && !is_minimized
 }
 
-/// Находит точку сцены под указателем: ближайшее из пересечений луча с кубом
-/// и плоскостью XY; `None`, если луч не попадает ни в один объект.
-fn pointer_hit(camera: &Camera, viewport: (u32, u32), cursor: (f32, f32)) -> Option<glam::Vec3> {
+/// Находит точку поверхности сцены под указателем: пересечение луча
+/// с плоскостью XY, если оно лежит в границах сцены; `None`, если луч не
+/// попадает в поверхность.
+fn pointer_hit(
+    camera: &Camera,
+    scene: &SceneDocument,
+    viewport: (u32, u32),
+    cursor: (f32, f32),
+) -> Option<glam::Vec3> {
     let (width, height) = viewport;
     if width == 0 || height == 0 {
         return None;
     }
     let aspect = width as f32 / height as f32;
     let ray = camera.screen_to_ray(aspect, width as f32, height as f32, cursor.0, cursor.1);
-    let cube_t = ray.aabb_intersection(cube_bounds().0, cube_bounds().1);
-    let plane_t = ray.horizontal_plane_intersection(0.0);
-    let t = match (cube_t, plane_t) {
-        (Some(cube), Some(plane)) => cube.min(plane),
-        (Some(cube), None) => cube,
-        (None, Some(plane)) => plane,
-        (None, None) => return None,
-    };
-    Some(ray.at(t))
+    let t = ray.horizontal_plane_intersection(SURFACE_Z)?;
+    let point = ray.at(t);
+    scene.contains_xy(point).then_some(point)
 }
 
 /// Формирует текст диагностики для заголовка окна: позиция и направление
 /// камеры, а также точка сцены под указателем (или «мимо»).
 fn diagnostics_text(
     camera: &Camera,
+    scene: &SceneDocument,
     viewport: (u32, u32),
     cursor: Option<(f32, f32)>,
 ) -> (String, Option<glam::Vec3>) {
@@ -54,7 +56,7 @@ fn diagnostics_text(
         "{WINDOW_TITLE} | камера ({:.2}, {:.2}, {:.2}) | взгляд ({:.2}, {:.2}, {:.2})",
         position.x, position.y, position.z, direction.x, direction.y, direction.z
     );
-    let hit = cursor.and_then(|cursor| pointer_hit(camera, viewport, cursor));
+    let hit = cursor.and_then(|cursor| pointer_hit(camera, scene, viewport, cursor));
     match hit {
         Some(point) => {
             text.push_str(&format!(
@@ -141,6 +143,9 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     controller: Option<EditorCameraController>,
+    scene: SceneDocument,
+    /// Шаг сетки, загруженный в GPU-буфер; `None` — до первой синхронизации.
+    grid_step: Option<f32>,
     is_occluded: bool,
     is_focused: bool,
     cursor_position: Option<(f32, f32)>,
@@ -161,6 +166,23 @@ impl App {
         {
             self.fail(event_loop, error.into());
         }
+    }
+
+    /// Перестраивает сетку и оси, если шаг сетки изменился с прошлого кадра:
+    /// шаг выбирается по высоте камеры, чтобы сетка оставалась читаемой
+    /// при любом масштабе.
+    fn sync_grid(&mut self) {
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let step = self.scene.grid_step_for_height(renderer.camera().position.z);
+        if self.grid_step == Some(step) {
+            return;
+        }
+        let mut lines = self.scene.grid_lines(step);
+        lines.extend_from_slice(&axes_lines(line_lift(step)));
+        renderer.set_lines(&lines);
+        self.grid_step = Some(step);
     }
 }
 
@@ -259,7 +281,17 @@ impl ApplicationHandler for App {
                     && let (Some(controller), Some(renderer)) =
                         (&mut self.controller, &mut self.renderer)
                 {
-                    controller.reset_to_default(renderer.camera_mut());
+                    let (width, height) = renderer.viewport_size();
+                    let aspect = if width > 0 && height > 0 {
+                        width as f32 / height as f32
+                    } else {
+                        1.0
+                    };
+                    controller.frame_scene(
+                        renderer.camera_mut(),
+                        self.scene.bounding_radius(),
+                        aspect,
+                    );
                 }
             }
             WindowEvent::MouseInput {
@@ -293,6 +325,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                self.sync_grid();
+
                 let Some(renderer) = &mut self.renderer else {
                     return;
                 };
@@ -311,6 +345,7 @@ impl ApplicationHandler for App {
                 if width > 0 && height > 0 {
                     let (text, marker) = diagnostics_text(
                         renderer.camera(),
+                        &self.scene,
                         (width, height),
                         self.cursor_position,
                     );
@@ -351,9 +386,18 @@ impl ApplicationHandler for App {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIEWPORT: (u32, u32) = (1280, 720);
+    const ASPECT: f32 = 16.0 / 9.0;
+
+    /// Камера общего вида на всю сцену, как при запуске приложения.
+    fn overview_camera(scene: &SceneDocument) -> Camera {
+        Camera::framing(glam::Vec3::ZERO, scene.bounding_radius(), ASPECT)
+    }
 
     #[test]
     fn rendering_runs_only_when_visible_and_not_minimized() {
@@ -402,38 +446,51 @@ mod tests {
     }
 
     #[test]
-    fn pointer_hit_at_screen_center_reaches_cube() {
-        let camera = Camera::default_editor();
-        let viewport = (1280, 720);
-        let hit = pointer_hit(&camera, viewport, (640.0, 360.0)).expect("центр кадра — куб");
-        let (min, max) = cube_bounds();
+    fn pointer_hit_at_overview_center_reaches_scene_center() {
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        let hit = pointer_hit(&camera, &scene, VIEWPORT, (640.0, 360.0))
+            .expect("центр обзора — центр сцены");
+        assert!(hit.length() < 1.0, "попадание далеко от центра сцены: {hit:?}");
+    }
+
+    #[test]
+    fn pointer_hit_tracks_scene_corner_at_kilometer_scale() {
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        let corner = glam::Vec3::new(2000.0, 2000.0, 0.0);
+        let (x, y) = camera
+            .world_to_screen(ASPECT, 1280.0, 720.0, corner)
+            .expect("угол сцены перед камерой обзора");
+        let hit = pointer_hit(&camera, &scene, VIEWPORT, (x, y))
+            .expect("угол сцены должен давать попадание");
         assert!(
-            hit.x >= min.x - 1e-3 && hit.x <= max.x + 1e-3
-                && hit.y >= min.y - 1e-3 && hit.y <= max.y + 1e-3
-                && hit.z >= min.z - 1e-3 && hit.z <= max.z + 1e-3,
-            "попадание вне куба: {hit:?}"
+            (hit - corner).length() < 2.0,
+            "потеря точности на километровом масштабе: {hit:?} != {corner:?}"
         );
     }
 
     #[test]
-    fn pointer_hit_on_empty_plane_reports_xy_point() {
-        let camera = Camera::default_editor();
-        let viewport = (1280, 720);
-        // Нижний край кадра: луч проходит мимо куба и попадает в плоскость XY.
-        let hit = pointer_hit(&camera, viewport, (640.0, 719.0)).expect("луч должен достичь плоскости");
-        assert!(hit.z.abs() < 1e-3, "точка не на плоскости XY: {hit:?}");
+    fn pointer_hit_misses_beyond_scene_bounds() {
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        // Край экрана обзора выходит за границы сцены: попадания нет.
+        assert_eq!(pointer_hit(&camera, &scene, VIEWPORT, (0.0, 0.0)), None);
+        assert_eq!(pointer_hit(&camera, &scene, VIEWPORT, (1279.0, 719.0)), None);
     }
 
     #[test]
     fn pointer_hit_returns_none_for_empty_viewport() {
-        let camera = Camera::default_editor();
-        assert_eq!(pointer_hit(&camera, (0, 0), (0.0, 0.0)), None);
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        assert_eq!(pointer_hit(&camera, &scene, (0, 0), (0.0, 0.0)), None);
     }
 
     #[test]
     fn diagnostics_text_shows_camera_state_and_hit() {
-        let camera = Camera::default_editor();
-        let (text, hit) = diagnostics_text(&camera, (1280, 720), Some((640.0, 360.0)));
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        let (text, hit) = diagnostics_text(&camera, &scene, VIEWPORT, Some((640.0, 360.0)));
         assert!(text.starts_with(WINDOW_TITLE));
         assert!(text.contains("камера ("), "нет позиции камеры: {text}");
         assert!(text.contains("взгляд ("), "нет направления камеры: {text}");
@@ -443,8 +500,9 @@ mod tests {
 
     #[test]
     fn diagnostics_text_marks_miss_without_hit() {
-        let camera = Camera::default_editor();
-        let (text, hit) = diagnostics_text(&camera, (1280, 720), None);
+        let scene = SceneDocument::new();
+        let camera = overview_camera(&scene);
+        let (text, hit) = diagnostics_text(&camera, &scene, VIEWPORT, None);
         assert!(text.contains("указатель: мимо"));
         assert_eq!(hit, None);
     }

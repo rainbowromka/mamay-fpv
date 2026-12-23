@@ -27,8 +27,9 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let base_color = vec3<f32>(0.75, 0.76, 0.80);
-    let ambient = 0.25;
+    // Исходная поверхность — плоская и белая (условный снег).
+    let base_color = vec3<f32>(1.0, 1.0, 1.0);
+    let ambient = 0.3;
     // light_direction указывает НА источник света.
     let diffuse = max(dot(normalize(input.normal), normalize(frame.light_direction.xyz)), 0.0);
     let color = base_color * (ambient + diffuse);

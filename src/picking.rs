@@ -80,12 +80,17 @@ impl Ray {
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::cube_bounds;
 
     const EPSILON: f32 = 1e-4;
+
+    /// Единичный ящик (0…1)³ для проверок пересечения с границами.
+    fn unit_box() -> (Vec3, Vec3) {
+        (Vec3::ZERO, Vec3::ONE)
+    }
 
     #[test]
     fn constructor_normalizes_direction() {
@@ -109,6 +114,21 @@ mod tests {
             .expect("луч вниз должен пересечь плоскость XY");
         assert!((t - 5.0).abs() < EPSILON);
         assert_eq!(ray.at(t), Vec3::new(2.0, -3.0, 0.0));
+    }
+
+    #[test]
+    fn downward_ray_keeps_kilometer_scale_coordinates() {
+        // Координаты километрового порядка сохраняются без заметной потери
+        // точности: попадание совпадает с проекцией начала луча на XY.
+        let origin = Vec3::new(1500.5, -1999.25, 300.0);
+        let ray = Ray::new(origin, Vec3::NEG_Z);
+        let t = ray
+            .horizontal_plane_intersection(0.0)
+            .expect("луч вниз должен пересечь плоскость XY");
+        let hit = ray.at(t);
+        assert!((hit.x - origin.x).abs() < 1e-3, "потеря точности по X: {hit:?}");
+        assert!((hit.y - origin.y).abs() < 1e-3, "потеря точности по Y: {hit:?}");
+        assert!(hit.z.abs() < 1e-6);
     }
 
     #[test]
@@ -144,51 +164,53 @@ mod tests {
     }
 
     #[test]
-    fn ray_directed_at_cube_center_hits_near_face() {
-        let (min, max) = cube_bounds();
-        let ray = Ray::new(Vec3::new(6.0, 0.0, 0.0), Vec3::NEG_X);
-        let t = ray.aabb_intersection(min, max).expect("луч вдоль -X должен попасть в куб");
-        assert!((t - 5.0).abs() < EPSILON, "грань +X куба в x = 1, расстояние 5, получено {t}");
+    fn ray_directed_at_box_center_hits_near_face() {
+        let (min, max) = unit_box();
+        let ray = Ray::new(Vec3::new(6.0, 0.5, 0.5), Vec3::NEG_X);
+        let t = ray.aabb_intersection(min, max).expect("луч вдоль -X должен попасть в ящик");
+        assert!((t - 5.0).abs() < EPSILON, "грань x = 1 в пяти метрах, получено {t}");
         assert!((ray.at(t).x - 1.0).abs() < EPSILON);
     }
 
     #[test]
-    fn ray_missing_cube_returns_none() {
-        let (min, max) = cube_bounds();
-        let ray = Ray::new(Vec3::new(6.0, 0.0, 0.0), Vec3::X);
+    fn ray_missing_box_returns_none() {
+        let (min, max) = unit_box();
+        let ray = Ray::new(Vec3::new(6.0, 0.5, 0.5), Vec3::X);
         assert_eq!(ray.aabb_intersection(min, max), None);
+        // Над ящиком, движение вбок: мимо.
         let above = Ray::new(Vec3::new(0.0, 0.0, 6.0), Vec3::new(0.0, 1.0, 0.0).normalize());
         assert_eq!(above.aabb_intersection(min, max), None);
     }
 
     #[test]
-    fn ray_starting_inside_cube_exits_through_boundary() {
-        let (min, max) = cube_bounds();
-        let ray = Ray::new(Vec3::ZERO, Vec3::X);
+    fn ray_starting_inside_box_exits_through_boundary() {
+        let (min, max) = unit_box();
+        let ray = Ray::new(Vec3::new(0.5, 0.5, 0.5), Vec3::X);
         let t = ray.aabb_intersection(min, max).expect("луч из центра должен выйти через грань");
-        assert!((t - 1.0).abs() < EPSILON);
+        assert!((t - 0.5).abs() < EPSILON);
     }
 
     #[test]
-    fn ray_through_cube_edge_still_intersects() {
-        let (min, max) = cube_bounds();
-        // Касательный луч по ребру z = 1, y = 1 параллелен оси X.
+    fn ray_through_box_edge_still_intersects() {
+        let (min, max) = unit_box();
+        // Касательный луч по ребру y = 1, z = 1 параллелен оси X.
         let ray = Ray::new(Vec3::new(-5.0, 1.0, 1.0), Vec3::X);
         let t = ray.aabb_intersection(min, max).unwrap();
-        assert!((ray.at(t) - Vec3::new(-1.0, 1.0, 1.0)).length() < EPSILON);
+        assert!((ray.at(t) - Vec3::new(0.0, 1.0, 1.0)).length() < EPSILON);
     }
 
     #[test]
-    fn ray_hits_cube_before_xy_plane() {
-        // Луч вниз входит в куб через грань +X на высоте z = 0.75 (t ≈ 5.5);
-        // плоскость XY пересекает его позже — уже внутри куба (t ≈ 7.3).
-        let (min, max) = cube_bounds();
-        let ray = Ray::new(Vec3::new(6.0, 0.0, 3.0), Vec3::new(-1.0, 0.0, -0.45));
-        let cube_t = ray.aabb_intersection(min, max).expect("луч должен попасть в куб");
+    fn ray_hits_kilometer_scale_box_before_xy_plane() {
+        // Ящик километрового масштаба (сцена 4 × 4 км, высота 4 км):
+        // луч вниз входит в его боковую грань раньше, чем достигнет
+        // плоскости XY.
+        let (min, max) = (Vec3::splat(-2000.0), Vec3::splat(2000.0));
+        let ray = Ray::new(Vec3::new(3000.0, 0.0, 1500.0), Vec3::new(-1.0, 0.0, -0.45));
+        let box_t = ray.aabb_intersection(min, max).expect("луч должен попасть в ящик");
         let plane_t = ray.horizontal_plane_intersection(0.0).expect("луч должен достичь плоскости");
-        assert!(cube_t < plane_t, "куб ближе плоскости: {cube_t} !< {plane_t}");
-        let hit = ray.at(cube_t);
-        assert!((hit.x - 1.0).abs() < 1e-3, "попадание не на грани +X: {hit:?}");
-        assert!((hit.z - 0.75).abs() < 1e-2, "неожиданная высота попадания: {hit:?}");
+        assert!(box_t < plane_t, "ящик ближе плоскости: {box_t} !< {plane_t}");
+        let hit = ray.at(box_t);
+        assert!((hit.x - 2000.0).abs() < 1e-2, "попадание не на грани x = 2000: {hit:?}");
+        assert!((hit.z - 1050.0).abs() < 1.0, "неожиданная высота попадания: {hit:?}");
     }
 }

@@ -1,17 +1,17 @@
 use std::fmt;
 use std::sync::Arc;
 
+use glam::Vec3;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 use crate::camera::{Camera, FrameUniforms, LIGHT_DIRECTION};
-use crate::mesh::{
-    CUBE_INDICES, CUBE_VERTICES, LineVertex, Vertex, axes_lines, grid_lines, marker_lines,
-};
+use crate::mesh::{LineVertex, Vertex, axes_lines, marker_lines};
+use crate::scene::{MAX_GRID_VERTICES, SceneDocument};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-const SHADER_SOURCE: &str = include_str!("shaders/cube.wgsl");
+const SHADER_SOURCE: &str = include_str!("shaders/surface.wgsl");
 const LINES_SHADER_SOURCE: &str = include_str!("shaders/lines.wgsl");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,9 +109,9 @@ pub struct Renderer {
     clear_color: FrameColor,
     is_minimized: bool,
     camera: Camera,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    index_count: u32,
+    surface_vertex_buffer: wgpu::Buffer,
+    surface_index_buffer: wgpu::Buffer,
+    surface_index_count: u32,
     line_vertex_buffer: wgpu::Buffer,
     line_vertex_count: u32,
     marker_buffer: wgpu::Buffer,
@@ -170,21 +170,27 @@ impl Renderer {
 
         let depth_view = make_depth_view(&device, config.width, config.height);
 
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cube-vertex-buffer"),
-            size: std::mem::size_of_val(&CUBE_VERTICES) as u64,
+        let scene = SceneDocument::new();
+        let surface_vertices = scene.surface_vertices();
+        let surface_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface-vertex-buffer"),
+            size: std::mem::size_of_val(&surface_vertices) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&CUBE_VERTICES));
+        queue.write_buffer(&surface_vertex_buffer, 0, bytemuck::cast_slice(&surface_vertices));
 
-        let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cube-index-buffer"),
-            size: std::mem::size_of_val(&CUBE_INDICES) as u64,
+        let surface_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface-index-buffer"),
+            size: std::mem::size_of_val(&SceneDocument::SURFACE_INDICES) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&CUBE_INDICES));
+        queue.write_buffer(
+            &surface_index_buffer,
+            0,
+            bytemuck::cast_slice(&SceneDocument::SURFACE_INDICES),
+        );
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame-uniform-buffer"),
@@ -218,15 +224,16 @@ impl Renderer {
 
         let pipeline = create_pipeline(&device, &config, &bind_group_layout);
 
-        let mut static_lines = grid_lines();
-        static_lines.extend_from_slice(&axes_lines());
+        // Буфер статических линий выделяется с запасом под сетку с минимальным
+        // шагом 1 м на всю сцену плюс цветные оси; содержимое обновляется
+        // через `set_lines` при смене масштаба.
+        let line_capacity = MAX_GRID_VERTICES + axes_lines(0.0).len();
         let line_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grid-axes-vertex-buffer"),
-            size: std::mem::size_of_val(static_lines.as_slice()) as u64,
+            size: (std::mem::size_of::<LineVertex>() * line_capacity) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&line_vertex_buffer, 0, bytemuck::cast_slice(&static_lines));
 
         let marker_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("hit-marker-vertex-buffer"),
@@ -237,6 +244,7 @@ impl Renderer {
 
         let line_pipeline = create_line_pipeline(&device, &config, &bind_group_layout);
 
+        let aspect = config.width.max(1) as f32 / config.height.max(1) as f32;
         Ok(Self {
             surface,
             device,
@@ -244,12 +252,12 @@ impl Renderer {
             config,
             clear_color: CLEAR_COLOR,
             is_minimized,
-            camera: Camera::default_editor(),
-            vertex_buffer,
-            index_buffer,
-            index_count: CUBE_INDICES.len() as u32,
+            camera: Camera::framing(Vec3::ZERO, scene.bounding_radius(), aspect),
+            surface_vertex_buffer,
+            surface_index_buffer,
+            surface_index_count: SceneDocument::SURFACE_INDICES.len() as u32,
             line_vertex_buffer,
-            line_vertex_count: static_lines.len() as u32,
+            line_vertex_count: 0,
             marker_buffer,
             marker_vertex_count: 0,
             uniform_buffer,
@@ -297,6 +305,15 @@ impl Renderer {
         }
     }
 
+    /// Обновляет статические линии сцены (сетку и оси); вызывается при смене
+    /// масштаба, когда меняется шаг сетки. Буфер выделен с запасом под
+    /// максимальную сетку (шаг 1 м на всю сцену) плюс оси.
+    pub fn set_lines(&mut self, lines: &[LineVertex]) {
+        self.queue
+            .write_buffer(&self.line_vertex_buffer, 0, bytemuck::cast_slice(lines));
+        self.line_vertex_count = lines.len() as u32;
+    }
+
     /// Показывает маркер точки попадания луча указателя; `None` прячет его.
     pub fn set_marker(&mut self, position: Option<glam::Vec3>) {
         match position {
@@ -336,7 +353,7 @@ impl Renderer {
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cube-pass"),
+                label: Some("scene-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -361,9 +378,9 @@ impl Renderer {
 
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            pass.set_vertex_buffer(0, self.surface_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.surface_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..self.surface_index_count, 0, 0..1);
 
             pass.set_pipeline(&self.line_pipeline);
             pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
@@ -437,18 +454,18 @@ fn create_pipeline(
     bind_group_layout: &wgpu::BindGroupLayout,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("cube-shader"),
+        label: Some("surface-shader"),
         source: wgpu::ShaderSource::Wgsl(SHADER_SOURCE.into()),
     });
 
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("cube-pipeline-layout"),
+        label: Some("surface-pipeline-layout"),
         bind_group_layouts: &[Some(bind_group_layout)],
         immediate_size: 0,
     });
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("cube-pipeline"),
+        label: Some("surface-pipeline"),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -539,10 +556,12 @@ fn create_line_pipeline(
             cull_mode: None,
             ..Default::default()
         },
+        // Линии приподняты над поверхностью (см. `scene::line_lift`), поэтому
+        // глубину можно не записывать: маркер и будущие линии не заслоняются.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),

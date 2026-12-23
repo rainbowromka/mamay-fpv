@@ -1,0 +1,15 @@
+[package]
+name = "mamay-fpv-panel"
+version = "0.1.0"
+edition = "2024"
+description = "Панель редактора «Мамай FPV» (Tauri 2 + React)"
+publish = false
+
+[dependencies]
+mamay-fpv = { path = "../.." }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+winit = "0.30"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

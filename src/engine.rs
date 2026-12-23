@@ -1,0 +1,216 @@
+//! Поток движка и связь с панелью редактора.
+//!
+//! Движок работает в собственном потоке: он создаёт `winit::EventLoop<EngineCommand>`
+//! (на Windows — с `with_any_thread(true)`), окно сцены, GPU-ресурсы и цикл
+//! рендеринга (см. `docs/AI.md`, раздел 7). Панель Tauri получает
+//! `EventLoopProxy<EngineCommand>` для команд и замыкание-приёмник
+//! `EngineEvent` для событий состояния; сам движок не зависит от Tauri.
+
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, Once, mpsc};
+
+use winit::event_loop::{EventLoop, EventLoopProxy};
+#[cfg(windows)]
+use winit::platform::windows::EventLoopBuilderExtWindows;
+
+use crate::app::{self, AppError};
+
+/// Команды панели редактора. Отправляются через `EventLoopProxy` и
+/// выполняются в `App::user_event` в потоке движка.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineCommand {
+    /// Корректно завершить цикл движка и его поток.
+    Shutdown,
+}
+
+/// События состояния движка, которые панель показывает пользователю.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineEvent {
+    /// Движок инициализировал окно сцены и GPU-ресурсы.
+    Started,
+    /// Пользователь закрыл окно сцены: цикл движка завершается.
+    SceneWindowClosed,
+    /// Цикл движка завершился без ошибки (обычно после `Shutdown`).
+    Stopped,
+    /// Движок завершился с ошибкой инициализации или работы.
+    Failed(String),
+    /// Поток движка паниковал; текст — сообщение паники.
+    Panicked(String),
+}
+
+/// Результат запуска потока движка: join-хендл потока и приёмник, из
+/// которого после построения цикла можно забрать `EventLoopProxy` для
+/// отправки команд.
+pub struct EngineSpawn {
+    pub join: std::thread::JoinHandle<()>,
+    pub proxy: mpsc::Receiver<EventLoopProxy<EngineCommand>>,
+}
+
+/// Сообщение последней паники потока движка: перехватчик ставится один раз
+/// на процесс, второй поток движка в приложении не создаётся.
+static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
+static PANIC_HOOK_SET: Once = Once::new();
+
+/// Момент запуска процесса для меток времени в диагностических сообщениях.
+static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn stamp() -> String {
+    let start = START.get_or_init(std::time::Instant::now);
+    format!("{:>7.3}s", start.elapsed().as_secs_f64())
+}
+
+/// Формирует читаемый текст паники из `PanicHookInfo`.
+fn panic_text(info: &panic::PanicHookInfo<'_>) -> String {
+    let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = info.payload().downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "неизвестная паника".to_owned()
+    };
+    match info.location() {
+        Some(location) => format!("{payload} ({location})"),
+        None => payload,
+    }
+}
+
+/// Ставит процессный перехватчик паник, запоминающий сообщение последней
+/// паники для последующей передачи в панель. Существующий перехватчик
+/// сохраняется и вызывается после записи сообщения.
+fn install_panic_hook() {
+    PANIC_HOOK_SET.call_once(|| {
+        let default_hook = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if let Ok(mut message) = PANIC_MESSAGE.lock() {
+                *message = Some(panic_text(info));
+            }
+            default_hook(info);
+        }));
+    });
+}
+
+/// Создаёт поток движка. Поток строит цикл событий, отправляет
+/// `EventLoopProxy` в `proxy`-канал и запускает цикл рендеринга; все
+/// события состояния передаются через `sink`. Паника потока переводится
+/// в `EngineEvent::Panicked`, а незавершённого потока не остаётся.
+pub fn spawn_engine(
+    sink: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+) -> std::io::Result<EngineSpawn> {
+    install_panic_hook();
+    // Отсчёт меток времени диагностики ведём от создания потока движка:
+    // оно происходит в начале работы приложения.
+    START.get_or_init(std::time::Instant::now);
+    let (proxy_tx, proxy_rx) = mpsc::channel();
+    let join = std::thread::Builder::new()
+        .name("engine".to_owned())
+        .spawn(move || run_engine_thread(sink, proxy_tx))?;
+    Ok(EngineSpawn {
+        join,
+        proxy: proxy_rx,
+    })
+}
+
+fn run_engine_thread(
+    sink: Arc<dyn Fn(EngineEvent) + Send + Sync>,
+    proxy_tx: mpsc::Sender<EventLoopProxy<EngineCommand>>,
+) {
+    eprintln!("[engine] поток движка создан");
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let event_loop = build_event_loop()?;
+        let proxy = event_loop.create_proxy();
+        // Панель ждёт прокси до запуска цикла; ошибка отправки означает,
+        // что приёмник уже уничтожен (панель закрылась) — выходим тихо.
+        proxy_tx.send(proxy).map_err(|_| AppError::EventLoop(
+            "панель закрылась до старта движка".to_owned(),
+        ))?;
+        app::run_event_loop(event_loop, Some(&sink))
+    }));
+
+    match result {
+        Ok(Ok(())) => {
+            eprintln!("[engine {}] цикл движка завершён без ошибки", stamp());
+            sink(EngineEvent::Stopped);
+            eprintln!("[engine {}] событие Stopped отправлено панели", stamp());
+        }
+        Ok(Err(error)) => {
+            eprintln!("[engine {}] цикл движка завершён с ошибкой: {error}", stamp());
+            sink(EngineEvent::Failed(error.to_string()));
+        }
+        Err(_) => {
+            let message = PANIC_MESSAGE
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take())
+                .unwrap_or_else(|| "паника потока движка без сообщения".to_owned());
+            eprintln!("[engine {}] поток движка паниковал: {message}", stamp());
+            sink(EngineEvent::Panicked(message));
+        }
+    }
+    eprintln!("[engine {}] поток движка завершён", stamp());
+}
+
+/// Строит цикл событий движка с пользовательскими командами панели.
+fn build_event_loop() -> Result<EventLoop<EngineCommand>, AppError> {
+    let mut builder = EventLoop::with_user_event();
+    #[cfg(windows)]
+    {
+        // Окно и цикл создаются и уничтожаются в потоке движка (см.
+        // `docs/AI.md`, раздел 7): разрешаем цикл winit вне главного потока.
+        builder.with_any_thread(true);
+    }
+    builder
+        .build()
+        .map_err(|error| AppError::EventLoop(error.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_command_requests_loop_exit() {
+        let mut app = app::App::default();
+        assert!(app.apply_engine_command(&EngineCommand::Shutdown));
+    }
+
+    #[test]
+    fn scene_window_close_notifies_panel() {
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let app = app::App::with_event_sink(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+
+        app.on_scene_window_close();
+
+        let events = events.lock().expect("блокировка событий");
+        assert_eq!(events.as_slice(), [EngineEvent::SceneWindowClosed]);
+    }
+
+    #[test]
+    fn engine_events_are_comparable_for_panel_state() {
+        assert_eq!(EngineEvent::Started, EngineEvent::Started);
+        assert_ne!(EngineEvent::Started, EngineEvent::Stopped);
+        assert_eq!(
+            EngineEvent::Panicked("тест".to_owned()),
+            EngineEvent::Panicked("тест".to_owned())
+        );
+    }
+
+    #[test]
+    fn panic_hook_captures_message_for_panel() {
+        install_panic_hook();
+        let worker = std::thread::spawn(|| {
+            let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+                panic!("тестовая паника движка");
+            }));
+        });
+        assert!(worker.join().is_ok());
+        let recorded = PANIC_MESSAGE
+            .lock()
+            .expect("блокировка сообщения паники")
+            .take();
+        let message = recorded.expect("сообщение паники записано");
+        assert!(message.contains("тестовая паника движка"), "текст: {message}");
+    }
+}

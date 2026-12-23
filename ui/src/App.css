@@ -1,0 +1,78 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  background: #14161b;
+  color: #e8eaef;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+.panel {
+  padding: 20px 16px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.subtitle {
+  margin: 4px 0 20px;
+  font-size: 13px;
+  color: #9aa0ac;
+}
+
+.status {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 8px;
+  background: #1d2027;
+  border: 1px solid #2a2e37;
+}
+
+.status-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-top: 4px;
+  border-radius: 50%;
+}
+
+.status-ok .status-dot {
+  background: #4caf7d;
+}
+
+.status-wait .status-dot {
+  background: #d8a94a;
+}
+
+.status-idle .status-dot {
+  background: #6b7280;
+}
+
+.status-error .status-dot {
+  background: #d9534f;
+}
+
+.status-text {
+  margin: 0;
+  font-size: 14px;
+}
+
+.status-detail {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #c08585;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

@@ -10,6 +10,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
+use crate::engine::{EngineCommand, EngineEvent};
 use crate::mesh::{axes_lines, selection_outline};
 use crate::raster;
 use crate::renderer::{RenderError, Renderer};
@@ -172,13 +173,33 @@ impl From<RenderError> for AppError {
     }
 }
 
+/// Диагностический запуск только движка без панели Tauri (см. `README.md`):
+/// цикл событий создаётся в вызывающем потоке, события состояния никуда не
+/// отправляются. Обычный запуск приложения идёт через Tauri-панель и
+/// `crate::engine::spawn_engine`.
 pub fn run() -> Result<(), AppError> {
-    let event_loop = EventLoop::new().map_err(|error| AppError::EventLoop(error.to_string()))?;
-    let mut app = App::default();
+    let event_loop = EventLoop::with_user_event()
+        .build()
+        .map_err(|error| AppError::EventLoop(error.to_string()))?;
+    run_event_loop(event_loop, None)
+}
+
+/// Запускает цикл движка на готовом цикле событий. `event_sink` получает
+/// события состояния (`Started`, `SceneWindowClosed` и другие) для панели;
+/// `None` — standalone-запуск без панели.
+pub fn run_event_loop(
+    event_loop: EventLoop<EngineCommand>,
+    event_sink: Option<&Arc<dyn Fn(EngineEvent) + Send + Sync>>,
+) -> Result<(), AppError> {
+    let mut app = match event_sink {
+        Some(sink) => App::with_event_sink(Arc::clone(sink)),
+        None => App::default(),
+    };
 
     event_loop
         .run_app(&mut app)
         .map_err(|error| AppError::EventLoop(error.to_string()))?;
+    eprintln!("[engine] run_app вернул управление");
 
     match app.fatal_error {
         Some(error) => Err(error),
@@ -186,8 +207,11 @@ pub fn run() -> Result<(), AppError> {
     }
 }
 
+/// Приёмник событий состояния для панели; `None` в standalone-запуске.
+pub type EventSink = Arc<dyn Fn(EngineEvent) + Send + Sync>;
+
 #[derive(Default)]
-struct App {
+pub struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     controller: Option<EditorCameraController>,
@@ -210,6 +234,39 @@ struct App {
     diagnostics_text: String,
     last_frame: Option<Instant>,
     fatal_error: Option<AppError>,
+    /// Приёмник событий состояния для панели; `None` в standalone-запуске.
+    event_sink: Option<EventSink>,
+}
+
+impl App {
+    /// Создаёт приложение с приёмником событий состояния для панели.
+    pub(crate) fn with_event_sink(sink: EventSink) -> Self {
+        Self {
+            event_sink: Some(sink),
+            ..Self::default()
+        }
+    }
+
+    /// Отправляет событие состояния панели, если приёмник подключён.
+    fn emit(&self, event: EngineEvent) {
+        if let Some(sink) = &self.event_sink {
+            sink(event);
+        }
+    }
+
+    /// Выполняет команду панели из `user_event`; возвращает `true`, если
+    /// цикл движка должен завершиться.
+    pub(crate) fn apply_engine_command(&mut self, command: &EngineCommand) -> bool {
+        match command {
+            EngineCommand::Shutdown => true,
+        }
+    }
+
+    /// Уведомляет панель о закрытии окна сцены; цикл завершается вызывающей
+    /// стороной после вызова.
+    pub(crate) fn on_scene_window_close(&self) {
+        self.emit(EngineEvent::SceneWindowClosed);
+    }
 }
 
 impl App {
@@ -366,7 +423,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<EngineCommand> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -397,6 +454,13 @@ impl ApplicationHandler for App {
         self.controller = Some(EditorCameraController::from_camera(renderer.camera()));
         self.renderer = Some(renderer);
         self.window = Some(window);
+        self.emit(EngineEvent::Started);
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, command: EngineCommand) {
+        if self.apply_engine_command(&command) {
+            event_loop.exit();
+        }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
@@ -430,6 +494,17 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => {
+                self.on_scene_window_close();
+                // Освобождаем окно и GPU-ресурсы до возврата в цикл: так
+                // уничтожение происходит в управляемом состоянии, а не после
+                // разрушения HWND оконным менеджером — иначе очистка wgpu
+                // может занимать секунды непредсказуемо.
+                self.renderer = None;
+                self.controller = None;
+                self.window = None;
+                self.grid_step = None;
+                self.grid_anchor = None;
+                self.selection_bounds = None;
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {

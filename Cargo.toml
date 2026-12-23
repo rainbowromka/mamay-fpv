@@ -12,3 +12,9 @@ pollster = "1.0.3"
 rfd = "0.15"
 wgpu = "31.0.1"
 winit = "0.30"
+
+# Корневой пакет — движок (lib + диагностический бинарник); Tauri-панель —
+# член `ui/src-tauri`, общий каталог сборки `target/`.
+[workspace]
+members = ["ui/src-tauri"]
+resolver = "3"

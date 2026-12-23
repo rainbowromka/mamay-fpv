@@ -1,0 +1,10 @@
+{
+  "name": "mamay-fpv",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Редактор горного рельефа и FPV-симулятор «Мамай FPV»",
+  "scripts": {
+    "dev": "npm --prefix ui run tauri dev",
+    "build": "npm --prefix ui run build"
+  }
+}

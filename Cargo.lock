@@ -2556,6 +2556,8 @@ dependencies = [
  "image",
  "pollster 1.0.3",
  "rfd",
+ "serde",
+ "serde_json",
  "wgpu",
  "winit",
 ]

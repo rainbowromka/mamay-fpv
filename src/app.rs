@@ -12,7 +12,8 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
 use crate::mesh::{axes_lines, selection_outline};
-use crate::raster;
+use crate::panel::{PanelError, PanelReply, SceneSnapshot};
+use crate::raster::{self, DecodedImage};
 use crate::renderer::{RenderError, Renderer};
 use crate::scene::{
     GRID_VIEW_CELLS, RASTER_Z, RasterLayer, Rect, SceneDocument, SURFACE_Z, line_lift,
@@ -277,12 +278,15 @@ impl App {
     /// цикл движка должен завершиться.
     pub(crate) fn apply_engine_command(&mut self, command: &EngineCommand) -> bool {
         match command {
-            EngineCommand::NewScene { geometry } => {
+            EngineCommand::NewScene { geometry, .. } => {
                 self.scene_window_geometry = *geometry;
                 self.scene_requested = true;
                 false
             }
             EngineCommand::Shutdown => true,
+            // Команды с ответом панели не завершают цикл и обрабатываются
+            // в `user_event` через `run_panel_command`.
+            _ => false,
         }
     }
 
@@ -388,34 +392,33 @@ impl App {
         self.grid_anchor = Some(anchor);
     }
 
-    /// Спрашивает файл PNG/JPG в диалоге, декодирует его и добавляет слой
-    /// в документ и GPU. Отмена диалога — тихий выход; битый или
-    /// отсутствующий файл — сообщение в заголовке окна без аварии.
-    fn import_raster(&mut self) {
-        let Some(window) = self.window.as_ref().cloned() else {
-            return;
-        };
+    /// Спрашивает файл PNG/JPG в диалоге и декодирует его. Отмена диалога —
+    /// тихий выход (`None`); битый или отсутствующий файл — `RasterError`.
+    /// Общая часть горячей клавиши I и команды панели: дальше изображение
+    /// применяет [`App::apply_raster_import`].
+    fn pick_and_load_raster(
+        &mut self,
+    ) -> Option<Result<(DecodedImage, std::path::PathBuf), raster::RasterError>> {
+        if self.window.is_none() || self.renderer.is_none() {
+            return None;
+        }
         // Диалог блокирует цикл событий: окно «замерзает» на время выбора —
         // допустимо для редактора при однократном импорте.
-        let Some(path) = rfd::FileDialog::new()
+        let path = rfd::FileDialog::new()
             .set_title("Импортировать растровый слой")
             .add_filter("Изображения PNG/JPG", &["png", "jpg", "jpeg"])
-            .pick_file()
-        else {
-            return;
+            .pick_file()?;
+        Some(raster::load_raster(&path).map(|image| (image, path)))
+    }
+
+    /// Добавляет декодированное изображение как слой в документ и GPU и
+    /// выбирает его. Единственная операция импорта: её вызывают и горячая
+    /// клавиша I, и команда панели. Возвращает индекс нового слоя.
+    fn apply_raster_import(&mut self, image: DecodedImage, path: std::path::PathBuf) -> usize {
+        let fitted = {
+            let renderer = self.renderer.as_mut().expect("проверка renderer перед вызовом");
+            raster::fit_image(&image, renderer.max_texture_dimension())
         };
-        let image = match raster::load_raster(&path) {
-            Ok(image) => image,
-            Err(error) => {
-                eprintln!("{error}");
-                self.status_message = Some(error.to_string());
-                return;
-            }
-        };
-        let Some(renderer) = &mut self.renderer else {
-            return;
-        };
-        let fitted = raster::fit_image(&image, renderer.max_texture_dimension());
         let name = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -428,15 +431,124 @@ impl App {
             image.height,
         ));
         let layer = &self.scene.raster_layers[index];
-        renderer.add_raster(&fitted, layer.bounds, layer.opacity);
+        self.renderer
+            .as_mut()
+            .expect("проверка renderer перед вызовом")
+            .add_raster(&fitted, layer.bounds, layer.opacity);
         debug_assert_eq!(
-            renderer.raster_count(),
+            self.renderer
+                .as_ref()
+                .expect("проверка renderer перед вызовом")
+                .raster_count(),
             self.scene.raster_layers.len(),
             "GPU-слои рассинхронизированы с документом"
         );
         self.selected_layer = Some(index);
         self.status_message = None;
-        window.request_redraw();
+        index
+    }
+
+    /// После изменения сцены: запрашивает кадр и уведомляет панель свежим
+    /// снимком состояния (см. `EngineEvent::SceneChanged`).
+    fn after_scene_mutation(&mut self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        self.emit(EngineEvent::SceneChanged(self.snapshot()));
+    }
+
+    /// Текущий снимок сцены для панели: слои документа и выбранный индекс.
+    fn snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot::from_document(&self.scene, self.selected_layer)
+    }
+
+    /// Импорт растра по команде панели. Без окна сцены — ошибка; отмена
+    /// диалога — текущий снимок без изменений.
+    fn import_raster_for_panel(&mut self) -> PanelReply {
+        if self.window.is_none() || self.renderer.is_none() {
+            return Err(PanelError::NoSceneWindow);
+        }
+        let Some(loaded) = self.pick_and_load_raster() else {
+            return Ok(self.snapshot());
+        };
+        let (image, path) = loaded.map_err(|error| {
+            eprintln!("{error}");
+            self.status_message = Some(error.to_string());
+            PanelError::from(error)
+        })?;
+        self.apply_raster_import(image, path);
+        Ok(self.snapshot())
+    }
+
+    /// Выбирает растровый слой по индексу; `None` сбрасывает выбор.
+    fn select_layer(&mut self, index: Option<usize>) -> PanelReply {
+        match index {
+            None => self.selected_layer = None,
+            Some(index) if index < self.scene.raster_layers.len() => {
+                self.selected_layer = Some(index);
+            }
+            Some(index) => return Err(PanelError::InvalidLayerIndex { index }),
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Удаляет слой по индексу из документа и GPU; выбор переходит к слою,
+    /// занявшему удалённую позицию, список пустеет — выбор сбрасывается.
+    fn delete_layer(&mut self, index: usize) -> Result<(), PanelError> {
+        if self.scene.remove_raster_layer(index).is_none() {
+            return Err(PanelError::InvalidLayerIndex { index });
+        }
+        if let Some(renderer) = &mut self.renderer {
+            debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
+        }
+        let count = self.scene.raster_layers.len();
+        self.selected_layer = match self.selected_layer {
+            None => None,
+            Some(_) if count == 0 => None,
+            Some(selected) if selected > index => Some(selected - 1),
+            Some(_) => Some(index.min(count - 1)),
+        };
+        Ok(())
+    }
+
+    /// Выполняет команду панели с ответом через канал (см. `EngineCommand`).
+    /// Успешный ответ сопровождается `request_redraw()` и событием со снимком
+    /// состояния; ошибка уходит только в ответ вызвавшему.
+    fn run_panel_command(&mut self, command: EngineCommand) {
+        match command {
+            EngineCommand::ImportRaster { reply } => {
+                let result = self.import_raster_for_panel();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SelectRaster { index, reply } => {
+                let result = self.select_layer(index);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::DeleteRaster { index, reply } => {
+                let result = self.delete_layer(index).map(|()| self.snapshot());
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::RequestSnapshot { reply } => {
+                let result = Ok(self.snapshot());
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::NewScene { .. } | EngineCommand::Shutdown => {
+                debug_assert!(false, "асинхронные команды маршрутизируются в user_event");
+            }
+        }
+    }
+
+    /// Отправляет ответ вызвавшему и после успеха обновляет кадр и панель.
+    fn finish_panel_command(
+        &mut self,
+        reply: std::sync::mpsc::Sender<PanelReply>,
+        result: PanelReply,
+    ) {
+        if result.is_ok() {
+            self.after_scene_mutation();
+        }
+        // Панель могла закрыться, не дождавшись ответа: сбой отправки игнорируем.
+        let _ = reply.send(result);
     }
 
     /// Переключает выбранный слой по кругу: `direction` 1 — вперёд,
@@ -451,26 +563,37 @@ impl App {
             None => count - 1,
             Some(index) => (index as i64 + direction).rem_euclid(count as i64) as usize,
         });
+        self.after_scene_mutation();
     }
 
-    /// Удаляет выбранный слой из документа и GPU; выбор переходит
-    /// к соседнему слою, список пустеет — выбор сбрасывается.
+    /// Удаляет выбранный слой по клавише Delete: та же операция, что и у
+    /// команды панели (см. [`App::delete_layer`]).
     fn delete_selected_layer(&mut self) {
         let Some(index) = self.selected_layer else {
             return;
         };
-        if self.scene.remove_raster_layer(index).is_none() {
+        if self.delete_layer(index).is_ok() {
+            self.after_scene_mutation();
+        }
+    }
+
+    /// Импорт растра по клавише I: та же операция, что и у команды панели
+    /// (диалог → [`App::apply_raster_import`]). Отмена диалога — тихий выход;
+    /// битый файл — сообщение в заголовке окна без аварии.
+    fn import_raster(&mut self) {
+        let Some(loaded) = self.pick_and_load_raster() else {
             return;
-        }
-        if let Some(renderer) = &mut self.renderer {
-            debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
-        }
-        let count = self.scene.raster_layers.len();
-        self.selected_layer = if count == 0 {
-            None
-        } else {
-            Some(index.min(count - 1))
         };
+        match loaded {
+            Ok((image, path)) => {
+                self.apply_raster_import(image, path);
+                self.after_scene_mutation();
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                self.status_message = Some(error.to_string());
+            }
+        }
     }
 
     /// Обновляет рамку выбранного слоя в GPU, когда выбор или границы слоя
@@ -500,15 +623,37 @@ impl ApplicationHandler<EngineCommand> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, command: EngineCommand) {
-        let create_scene = matches!(command, EngineCommand::NewScene { .. });
-        if self.apply_engine_command(&command) {
-            event_loop.exit();
-            return;
-        }
-        // Команда NewScene пришла до `resumed` или при неактивном окне:
-        // создаём сцену сразу, пока цикл активен.
-        if create_scene && self.window.is_none() {
-            self.create_scene_window(event_loop);
+        match command {
+            EngineCommand::Shutdown => {
+                if self.apply_engine_command(&EngineCommand::Shutdown) {
+                    event_loop.exit();
+                }
+            }
+            EngineCommand::NewScene { geometry, reply } => {
+                self.apply_engine_command(&EngineCommand::NewScene {
+                    geometry,
+                    reply: None,
+                });
+                // Команда NewScene пришла до `resumed` или при неактивном окне:
+                // создаём сцену сразу, пока цикл активен.
+                if self.window.is_none() {
+                    self.create_scene_window(event_loop);
+                }
+                // Панель ждёт подтверждения: push-событие `started` могло уйти
+                // до оформления подписки, и панель зависла бы на «готов».
+                if let Some(reply) = reply {
+                    let result = if self.window.is_some() {
+                        Ok(self.snapshot())
+                    } else {
+                        // Окно не создано: `create_scene_window` уже сообщил
+                        // панели `Failed` и завершил цикл.
+                        Err(PanelError::NoSceneWindow)
+                    };
+                    let _ = reply.send(result);
+                }
+            }
+            // Команды с ответом панели: выполняются в потоке движка здесь.
+            command => self.run_panel_command(command),
         }
     }
 
@@ -778,6 +923,7 @@ impl ApplicationHandler<EngineCommand> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     const VIEWPORT: (u32, u32) = (1280, 720);
     const ASPECT: f32 = 16.0 / 9.0;
@@ -926,6 +1072,134 @@ mod tests {
         app.delete_selected_layer();
         assert!(app.scene.raster_layers.is_empty());
         assert_eq!(app.selected_layer, None);
+    }
+
+    /// Отправляет команду панели в `run_panel_command` и забирает ответ.
+    fn run_panel(
+        app: &mut App,
+        command: fn(std::sync::mpsc::Sender<PanelReply>) -> EngineCommand,
+    ) -> PanelReply {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_panel_command(command(tx));
+        rx.recv().expect("ответ на команду панели")
+    }
+
+    #[test]
+    fn panel_import_without_scene_window_reports_error() {
+        let mut app = App::default();
+        let error = run_panel(&mut app, |reply| EngineCommand::ImportRaster { reply })
+            .expect_err("без окна сцены импорт невозможен");
+        assert_eq!(error, PanelError::NoSceneWindow);
+    }
+
+    #[test]
+    fn panel_select_validates_index_and_updates_selection() {
+        let mut app = App::default();
+        for name in ["а", "б"] {
+            app.scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                std::path::Path::new("x.png").to_path_buf(),
+                10,
+                10,
+            ));
+        }
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SelectRaster {
+            index: Some(1),
+            reply,
+        })
+        .expect("выбор валидного слоя успешен");
+        assert_eq!(snapshot.selected, Some(1));
+        assert_eq!(app.selected_layer, Some(1));
+
+        let error = run_panel(&mut app, |reply| EngineCommand::SelectRaster {
+            index: Some(5),
+            reply,
+        })
+        .expect_err("индекс вне списка отклонён");
+        assert_eq!(error, PanelError::InvalidLayerIndex { index: 5 });
+        // Отклонённая команда выбор не меняет.
+        assert_eq!(app.selected_layer, Some(1));
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SelectRaster {
+            index: None,
+            reply,
+        })
+        .expect("сброс выбора успешен");
+        assert_eq!(snapshot.selected, None);
+    }
+
+    #[test]
+    fn panel_delete_removes_layer_and_shifts_selection() {
+        let mut app = App::default();
+        for name in ["а", "б", "в"] {
+            app.scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                std::path::Path::new("x.png").to_path_buf(),
+                10,
+                10,
+            ));
+        }
+        app.selected_layer = Some(2);
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::DeleteRaster { index: 1, reply })
+            .expect("удаление успешно");
+        assert_eq!(snapshot.layers.len(), 2);
+        assert_eq!(snapshot.layers[1].name, "в");
+        // Выбранный «в» сдвинулся с индекса 2 на 1.
+        assert_eq!(snapshot.selected, Some(1));
+        assert_eq!(app.scene.raster_layers.len(), 2);
+
+        let error = run_panel(&mut app, |reply| EngineCommand::DeleteRaster { index: 9, reply })
+            .expect_err("индекс вне списка отклонён");
+        assert_eq!(error, PanelError::InvalidLayerIndex { index: 9 });
+        assert_eq!(app.scene.raster_layers.len(), 2, "отклонённая команда документ не меняет");
+    }
+
+    #[test]
+    fn panel_snapshot_reports_current_document() {
+        let mut app = App::default();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::RequestSnapshot { reply })
+            .expect("снимок без окна сцены допустим");
+        assert!(snapshot.layers.is_empty());
+
+        app.scene.add_raster_layer(RasterLayer::new(
+            "орто".to_owned(),
+            std::path::Path::new("o.png").to_path_buf(),
+            100,
+            100,
+        ));
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::RequestSnapshot { reply })
+            .expect("снимок без окна сцены допустим");
+        assert_eq!(snapshot.layers.len(), 1);
+        assert_eq!(snapshot.layers[0].name, "орто");
+    }
+
+    #[test]
+    fn panel_command_emits_scene_changed_snapshot() {
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let mut app = App::with_event_sink(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+        app.scene.add_raster_layer(RasterLayer::new(
+            "а".to_owned(),
+            std::path::Path::new("a.png").to_path_buf(),
+            10,
+            10,
+        ));
+
+        let reply = run_panel(&mut app, |reply| EngineCommand::SelectRaster {
+            index: Some(0),
+            reply,
+        });
+        assert!(reply.is_ok());
+
+        let events = events.lock().expect("блокировка событий");
+        assert_eq!(events.len(), 1);
+        let EngineEvent::SceneChanged(snapshot) = &events[0] else {
+            panic!("ожидается SceneChanged, получено {:?}", events[0]);
+        };
+        assert_eq!(snapshot.selected, Some(0));
+        assert_eq!(snapshot.layers.len(), 1);
     }
 
     #[test]

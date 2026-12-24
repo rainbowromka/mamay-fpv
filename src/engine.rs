@@ -14,17 +14,36 @@ use winit::event_loop::{EventLoop, EventLoopProxy};
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 use crate::app::{self, AppError};
+use crate::panel::{ReplySender, SceneSnapshot};
 
 /// Команды панели редактора. Отправляются через `EventLoopProxy` и
-/// выполняются в `App::user_event` в потоке движка.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// выполняются в `App::user_event` в потоке движка. Варианты с `reply`
+/// отвечают на конкретный `invoke` панели через канал; `NewScene` и
+/// `Shutdown` — асинхронные команды без ответа.
+#[derive(Debug)]
 pub enum EngineCommand {
     /// Создать окно сцены и GPU-ресурсы. Геометрия окна приходит от панели;
     /// `None` — размеры по умолчанию. Повторная команда с созданным окном
-    /// только обновляет запомненную геометрию.
-    NewScene { geometry: Option<SceneWindowGeometry> },
+    /// только обновляет запомненную геометрию. `reply` — канал подтверждения
+    /// для панели: движок отвечает снимком состояния, когда окно создано (или
+    /// ошибкой, если создать его не удалось). `None` — без ожидания
+    /// (внутренние вызовы и тесты).
+    NewScene {
+        geometry: Option<SceneWindowGeometry>,
+        reply: Option<ReplySender>,
+    },
     /// Корректно завершить цикл движка и его поток.
     Shutdown,
+    /// Показать диалог выбора файла, импортировать растр в документ и GPU.
+    /// Отмена диалога отвечает текущим снимком без изменений.
+    ImportRaster { reply: ReplySender },
+    /// Выбрать растровый слой по индексу (`None` — сброс выбора).
+    SelectRaster { index: Option<usize>, reply: ReplySender },
+    /// Удалить растровый слой по индексу из документа и GPU.
+    DeleteRaster { index: usize, reply: ReplySender },
+    /// Ответить текущим снимком состояния без изменений (начальный снимок
+    /// для панели при монтировании).
+    RequestSnapshot { reply: ReplySender },
 }
 
 /// Прямоугольная область экрана в физических пикселях: начальная
@@ -39,7 +58,7 @@ pub struct SceneWindowGeometry {
 }
 
 /// События состояния движка, которые панель показывает пользователю.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EngineEvent {
     /// Цикл движка запущен и ждёт команд панели; окно сцены ещё не создано.
     Ready,
@@ -53,6 +72,9 @@ pub enum EngineEvent {
     Failed(String),
     /// Поток движка паниковал; текст — сообщение паники.
     Panicked(String),
+    /// Снимок состояния сцены изменился (импорт, выбор, удаление слоя,
+    /// горячие клавиши окна сцены): панель обновляет отображаемый список.
+    SceneChanged(SceneSnapshot),
 }
 
 /// Результат запуска потока движка: join-хендл потока и приёмник, из
@@ -204,11 +226,15 @@ mod tests {
         };
         assert!(!app.apply_engine_command(&EngineCommand::NewScene {
             geometry: Some(geometry),
+            reply: None,
         }));
         assert!(app.scene_requested());
         assert_eq!(app.scene_window_geometry(), Some(geometry));
         // Повторная команда не завершает цикл и обновляет геометрию.
-        assert!(!app.apply_engine_command(&EngineCommand::NewScene { geometry: None }));
+        assert!(!app.apply_engine_command(&EngineCommand::NewScene {
+            geometry: None,
+            reply: None,
+        }));
         assert_eq!(app.scene_window_geometry(), None);
     }
 

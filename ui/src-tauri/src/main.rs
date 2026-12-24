@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use mamay_fpv::engine::{self, EngineCommand, EngineEvent, SceneWindowGeometry};
+use mamay_fpv::panel::{PanelReply, SceneSnapshot};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State};
 use winit::event_loop::EventLoopProxy;
@@ -86,16 +87,20 @@ fn position_panel(app: &AppHandle, panel: &SceneWindowGeometry) {
 }
 
 /// Состояние движка в backend панели: прокси команд для цикла winit,
-/// join-хендл потока и последнее событие состояния (для запроса статуса
-/// React при монтировании: push-события, ушедшие раньше подписки, теряются).
+/// join-хендл потока, последнее событие состояния и последний снимок сцены
+/// (для запросов React при монтировании: push-события, ушедшие раньше
+/// подписки, теряются).
 struct EngineState {
     proxy: Mutex<Option<EventLoopProxy<EngineCommand>>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     last_event: Arc<Mutex<Option<EngineEvent>>>,
+    last_scene: Arc<Mutex<Option<SceneSnapshot>>>,
 }
 
 /// Сериализует событие состояния движка в JSON для React: дисциплина
 /// `type` + `message` соответствует `EngineEventPayload` в `ui/src/App.tsx`.
+/// Снимки сцены идут отдельным событием `scene-event` (см.
+/// [`scene_event_payload`]).
 fn engine_event_payload(event: &EngineEvent) -> Value {
     match event {
         EngineEvent::Ready => json!({ "type": "ready" }),
@@ -104,12 +109,25 @@ fn engine_event_payload(event: &EngineEvent) -> Value {
         EngineEvent::Stopped => json!({ "type": "stopped" }),
         EngineEvent::Failed(message) => json!({ "type": "failed", "message": message }),
         EngineEvent::Panicked(message) => json!({ "type": "panicked", "message": message }),
+        EngineEvent::SceneChanged(snapshot) => scene_event_payload(snapshot),
     }
 }
 
+/// Сериализует снимок состояния сцены для React: дисциплина `type` +
+/// `layers` + `selected` соответствует `SceneEventPayload` в `ui/src/App.tsx`.
+fn scene_event_payload(snapshot: &SceneSnapshot) -> Value {
+    serde_json::to_value(snapshot).expect("снимок сцены всегда сериализуется")
+}
+
 /// Пересылает событие состояния движка в React; сбой отправки означает, что
-/// окно панели уже закрыто — игнорируется.
-fn emit_engine_event(handle: &AppHandle, event: &EngineEvent) {
+/// окно панели уже закрыто — игнорируется. Снимки сцены запоминаются для
+/// последующего запроса React (`scene_snapshot`).
+fn emit_engine_event(handle: &AppHandle, event: &EngineEvent, last_scene: &Arc<Mutex<Option<SceneSnapshot>>>) {
+    if let EngineEvent::SceneChanged(snapshot) = event {
+        *last_scene.lock().expect("блокировка снимка сцены") = Some(snapshot.clone());
+        let _ = handle.emit("scene-event", scene_event_payload(snapshot));
+        return;
+    }
     let _ = handle.emit("engine-event", engine_event_payload(event));
 }
 
@@ -126,23 +144,82 @@ fn engine_status(state: State<'_, EngineState>) -> Option<Value> {
         .map(engine_event_payload)
 }
 
-/// Создаёт сцену: React отправляет команду после монтирования панели,
-/// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
-/// текущей рабочей области, чтобы сцена заняла пространство справа от
-/// панели без перекрытия.
+/// Возвращает последний известный снимок сцены (список растровых слоёв и
+/// выбор). React запрашивает его при монтировании, чтобы не зависеть от
+/// push-событий, ушедших до подписки на `scene-event`.
 #[tauri::command]
-fn new_scene(state: State<'_, EngineState>, app: AppHandle) -> Result<(), String> {
+fn scene_snapshot(state: State<'_, EngineState>) -> Option<Value> {
+    state
+        .last_scene
+        .lock()
+        .expect("блокировка снимка сцены")
+        .as_ref()
+        .map(scene_event_payload)
+}
+
+/// Отправляет команду панели в цикл движка и ждёт ответ по каналу.
+/// `build` оборачивает отправитель ответа в команду; таймаут защищает панель
+/// от зависшего движка — она показывает понятную ошибку вместо вечного
+/// ожидания.
+async fn send_panel_command(
+    state: State<'_, EngineState>,
+    build: impl FnOnce(mpsc::Sender<PanelReply>) -> EngineCommand,
+) -> Result<Value, String> {
     let proxy = state
         .proxy
         .lock()
         .expect("блокировка прокси")
         .clone()
         .ok_or_else(|| "движок недоступен".to_owned())?;
+    let (tx, rx) = mpsc::channel();
     proxy
-        .send_event(EngineCommand::NewScene {
-            geometry: scene_geometry(&app),
-        })
-        .map_err(|_| "движок завершил работу".to_owned())
+        .send_event(build(tx))
+        .map_err(|_| "движок завершил работу".to_owned())?;
+    let reply = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(Duration::from_secs(30))
+    })
+    .await
+    .map_err(|error| format!("ожидание ответа движка прервано: {error}"))?
+    .map_err(|_| "движок не ответил на команду за 30 с".to_owned())?;
+    match reply {
+        Ok(snapshot) => Ok(scene_event_payload(&snapshot)),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Импортирует растровый слой: диалог выбора файла показывает движок,
+/// результат возвращается как свежий снимок сцены.
+#[tauri::command]
+async fn import_raster(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::ImportRaster { reply }).await
+}
+
+/// Выбирает растровый слой по индексу (`null` — сброс выбора).
+#[tauri::command]
+async fn select_raster(state: State<'_, EngineState>, index: Option<usize>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SelectRaster { index, reply }).await
+}
+
+/// Удаляет растровый слой по индексу.
+#[tauri::command]
+async fn delete_raster(state: State<'_, EngineState>, index: usize) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::DeleteRaster { index, reply }).await
+}
+
+/// Создаёт сцену: React отправляет команду после монтирования панели,
+/// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
+/// текущей рабочей области, чтобы сцена заняла пространство справа от
+/// панели без перекрытия. Команда дожидается подтверждения движка и
+/// возвращает снимок состояния: push-событие `started` могло уйти до
+/// подписки панели, и она не должна считать отправку успешным выполнением.
+#[tauri::command]
+async fn new_scene(state: State<'_, EngineState>, app: AppHandle) -> Result<Value, String> {
+    let geometry = scene_geometry(&app);
+    send_panel_command(state, |reply| EngineCommand::NewScene {
+        geometry,
+        reply: Some(reply),
+    })
+    .await
 }
 
 /// Ждёт завершения потока движка с ограничением по времени. В норме поток
@@ -167,7 +244,14 @@ fn join_engine_thread(join: std::thread::JoinHandle<()>) {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![engine_status, new_scene])
+        .invoke_handler(tauri::generate_handler![
+            engine_status,
+            scene_snapshot,
+            new_scene,
+            import_raster,
+            select_raster,
+            delete_raster
+        ])
         .setup(|app| {
             let handle = app.handle().clone();
             if let Some(panel) = panel_geometry(&handle) {
@@ -175,27 +259,33 @@ fn main() {
             }
             let last_event: Arc<Mutex<Option<EngineEvent>>> = Arc::new(Mutex::new(None));
             let last_event_for_sink = Arc::clone(&last_event);
+            let last_scene: Arc<Mutex<Option<SceneSnapshot>>> = Arc::new(Mutex::new(None));
+            let last_scene_for_sink = Arc::clone(&last_scene);
 
             let spawn = match engine::spawn_engine(Arc::new(move |event| {
-                *last_event_for_sink
-                    .lock()
-                    .expect("блокировка события движка") = Some(event.clone());
-                emit_engine_event(&handle, &event);
+                // Снимки сцены не являются «состоянием движка»: статус панели
+                // хранит только события жизненного цикла, снимки — отдельно.
+                if !matches!(event, EngineEvent::SceneChanged(_)) {
+                    *last_event_for_sink
+                        .lock()
+                        .expect("блокировка события движка") = Some(event.clone());
+                }
+                emit_engine_event(&handle, &event, &last_scene_for_sink);
             })) {
                 Ok(spawn) => spawn,
                 Err(error) => {
                     // Поток не создан: показываем ошибку в панели, сама панель
                     // остаётся работоспособной.
-                    emit_engine_event(
-                        app.handle(),
-                        &EngineEvent::Failed(format!(
-                            "не удалось создать поток движка: {error}"
-                        )),
-                    );
+                    let failed = EngineEvent::Failed(format!(
+                        "не удалось создать поток движка: {error}"
+                    ));
+                    *last_event.lock().expect("блокировка события движка") = Some(failed.clone());
+                    emit_engine_event(app.handle(), &failed, &last_scene);
                     app.manage(EngineState {
                         proxy: Mutex::new(None),
                         join: Mutex::new(None),
                         last_event,
+                        last_scene,
                     });
                     return Ok(());
                 }
@@ -210,6 +300,7 @@ fn main() {
                 proxy: Mutex::new(proxy),
                 join: Mutex::new(Some(spawn.join)),
                 last_event,
+                last_scene,
             });
             Ok(())
         })
@@ -302,5 +393,51 @@ mod tests {
             engine_event_payload(&EngineEvent::Panicked("паника".to_owned())),
             json!({ "type": "panicked", "message": "паника" })
         );
+    }
+
+    fn test_snapshot() -> SceneSnapshot {
+        SceneSnapshot {
+            layers: vec![mamay_fpv::panel::RasterLayerDto {
+                index: 0,
+                name: "орто".to_owned(),
+                path: "ortho.png".to_owned(),
+                opacity: 1.0,
+                bounds: mamay_fpv::panel::RectDto {
+                    min_x: -500.0,
+                    min_y: -250.0,
+                    max_x: 500.0,
+                    max_y: 250.0,
+                },
+            }],
+            selected: Some(0),
+        }
+    }
+
+    #[test]
+    fn scene_event_payload_serializes_snapshot_for_react() {
+        let value = scene_event_payload(&test_snapshot());
+        assert_eq!(value["selected"], json!(0));
+        let layer = &value["layers"][0];
+        assert_eq!(layer["index"], json!(0));
+        assert_eq!(layer["name"], json!("орто"));
+        assert_eq!(layer["path"], json!("ortho.png"));
+        assert_eq!(layer["opacity"], json!(1.0));
+        assert_eq!(layer["bounds"]["min_x"], json!(-500.0));
+        assert_eq!(layer["bounds"]["max_y"], json!(250.0));
+    }
+
+    #[test]
+    fn engine_event_payload_maps_scene_changed_to_snapshot_json() {
+        let value = engine_event_payload(&EngineEvent::SceneChanged(test_snapshot()));
+        assert_eq!(value["selected"], json!(Some(0)));
+        assert_eq!(value["layers"].as_array().expect("список слоёв").len(), 1);
+    }
+
+    #[test]
+    fn panel_error_converts_to_readable_message() {
+        let message = mamay_fpv::panel::PanelError::InvalidLayerIndex { index: 3 }.to_string();
+        assert!(message.contains('3'), "нет индекса: {message}");
+        let message = mamay_fpv::panel::PanelError::NoSceneWindow.to_string();
+        assert!(message.contains("окно сцены"), "нет контекста: {message}");
     }
 }

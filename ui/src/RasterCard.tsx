@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { RasterLayerDto } from "./types";
+import type { RasterEditKind, RasterLayerDto } from "./types";
 
 function layerSize(layer: RasterLayerDto): string {
   const width = Math.round(layer.bounds.max_x - layer.bounds.min_x);
@@ -22,11 +22,12 @@ type RasterCardProps = {
   rowNumber: number;
   selected: boolean;
   disabled: boolean;
-  moveActive: boolean;
-  moveDisabled: boolean;
+  /** Какой инструмент сейчас активен именно на этом слое (по снимку движка). */
+  activeKind: RasterEditKind | null;
+  toolsDisabled: boolean;
   onSelect: (layer: RasterLayerDto) => void;
   onVisibilityChange: (index: number, visible: boolean) => void;
-  onMoveModeChange: (index: number, enabled: boolean) => void;
+  onEditModeChange: (kind: RasterEditKind, index: number, enabled: boolean) => void;
 };
 
 export default function RasterCard({
@@ -34,20 +35,27 @@ export default function RasterCard({
   rowNumber,
   selected,
   disabled,
-  moveActive,
-  moveDisabled,
+  activeKind,
+  toolsDisabled,
   onSelect,
   onVisibilityChange,
-  onMoveModeChange,
+  onEditModeChange,
 }: RasterCardProps) {
   const [expanded, setExpanded] = useState(false);
   const centerX = (layer.bounds.min_x + layer.bounds.max_x) * 0.5;
   const centerY = (layer.bounds.min_y + layer.bounds.max_y) * 0.5;
 
+  const hint =
+    activeKind === "move"
+      ? "Перемещение: зажмите левую кнопку на картинке этого растра и тяните по XY. Esc или повторное нажатие кнопки — выход из режима."
+      : activeKind === "rotate"
+        ? "Поворот: зажмите левую кнопку на картинке и тяните вверх (против часовой) или вниз (по часовой); вся высота окна — 45°. Отпускание фиксирует угол, Esc откатывает жест и выходит."
+        : "Инструменты работают в окне сцены левой кнопкой мыши за картинку растра и недоступны, когда растр или общий слой растров скрыт.";
+
   return (
     <li
       className={
-        selected || moveActive
+        selected || activeKind !== null
           ? "raster-card raster-card-selected"
           : "raster-card"
       }
@@ -103,18 +111,22 @@ export default function RasterCard({
           <div className="raster-card-actions">
             <button
               type="button"
-              className={moveActive ? "button button-active" : "button"}
-              disabled={moveDisabled}
-              onClick={() => onMoveModeChange(layer.index, !moveActive)}
+              className={activeKind === "move" ? "button button-active" : "button"}
+              disabled={toolsDisabled}
+              onClick={() => onEditModeChange("move", layer.index, activeKind !== "move")}
             >
               Перемещение
             </button>
+            <button
+              type="button"
+              className={activeKind === "rotate" ? "button button-active" : "button"}
+              disabled={toolsDisabled}
+              onClick={() => onEditModeChange("rotate", layer.index, activeKind !== "rotate")}
+            >
+              Поворот
+            </button>
           </div>
-          <p className="hint">
-            {moveActive
-              ? "Режим включён: зажмите левую кнопку на картинке этого растра в окне сцены и тяните в стороны. Esc или повторное нажатие кнопки — выход из режима."
-              : "Перемещение двигает растр левой кнопкой мыши только по XY, захват — за картинку растра. Кнопка недоступна для скрытого растра."}
-          </p>
+          <p className="hint">{hint}</p>
         </div>
       )}
     </li>

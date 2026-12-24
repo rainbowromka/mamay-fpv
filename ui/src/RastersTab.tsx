@@ -1,5 +1,5 @@
 import RasterCard from "./RasterCard";
-import type { RasterEditModeDto, RasterLayerDto } from "./types";
+import type { RasterEditKind, RasterEditModeDto, RasterLayerDto } from "./types";
 
 type RastersTabProps = {
   showRasters: boolean;
@@ -14,7 +14,7 @@ type RastersTabProps = {
   onSelect: (layer: RasterLayerDto) => void;
   onDelete: (index: number) => void;
   onLayerVisibilityChange: (index: number, visible: boolean) => void;
-  onMoveModeChange: (index: number, enabled: boolean) => void;
+  onEditModeChange: (kind: RasterEditKind, index: number, enabled: boolean) => void;
 };
 
 export default function RastersTab({
@@ -30,7 +30,7 @@ export default function RastersTab({
   onSelect,
   onDelete,
   onLayerVisibilityChange,
-  onMoveModeChange,
+  onEditModeChange,
 }: RastersTabProps) {
   return (
     <section className="rasters">
@@ -66,7 +66,8 @@ export default function RastersTab({
       ) : (
         <ul className="layer-list">
           {layers.map((layer, position) => {
-            const moveActive = editMode?.kind === "move" && editMode.layer === layer.index;
+            const activeKind =
+              editMode && editMode.layer === layer.index ? editMode.kind : null;
             return (
               <RasterCard
                 key={layer.index}
@@ -74,11 +75,11 @@ export default function RastersTab({
                 rowNumber={position + 1}
                 selected={layer.index === selected}
                 disabled={busy}
-                moveActive={moveActive}
-                moveDisabled={busy || !engineReady || !showRasters || !layer.visible}
+                activeKind={activeKind}
+                toolsDisabled={busy || !engineReady || !showRasters || !layer.visible}
                 onSelect={onSelect}
                 onVisibilityChange={onLayerVisibilityChange}
-                onMoveModeChange={onMoveModeChange}
+                onEditModeChange={onEditModeChange}
               />
             );
           })}
@@ -98,9 +99,9 @@ export default function RastersTab({
       </div>
       {actionMessage && <p className="action-message">{actionMessage}</p>}
       <p className="hint">
-        Нажатие на строку слоя раскрывает карточку. В режиме «Перемещение» тяните растр левой кнопкой
-        мыши за картинку в окне сцены; Esc или повторное нажатие кнопки выключает режим. Горячие
-        клавиши окна сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
+        Нажатие на строку слоя раскрывает карточку. Включайте «Перемещение» или «Поворот» и тяните
+        растр левой кнопкой мыши за его картинку в окне сцены; Esc выключает режим. Горячие клавиши
+        окна сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
       </p>
     </section>
   );

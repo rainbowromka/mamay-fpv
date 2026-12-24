@@ -240,7 +240,7 @@ async fn set_raster_visible(
     .await
 }
 
-/// Включает инструмент редактирования растра `kind` (`"move"`) на слое `index`
+/// Включает инструмент редактирования растра `kind` (`"move"` или `"rotate"`) на слое `index`
 /// или выключает активный режим (`index: null`). Режим хранится в движке.
 #[tauri::command]
 async fn set_raster_edit_mode(
@@ -507,6 +507,7 @@ mod tests {
     fn unknown_edit_kind_is_rejected_before_sending() {
         assert_eq!(RasterEditKind::from_name("scale"), None);
         assert_eq!(RasterEditKind::from_name("move"), Some(RasterEditKind::Move));
+        assert_eq!(RasterEditKind::from_name("rotate"), Some(RasterEditKind::Rotate));
     }
 
     #[test]

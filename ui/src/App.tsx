@@ -7,6 +7,7 @@ import SurfaceTab from "./SurfaceTab";
 import {
   type EngineEventPayload,
   type EngineState,
+  type RasterEditKind,
   type RasterLayerDto,
   type SceneSnapshot,
   type TabId,
@@ -219,11 +220,11 @@ export default function App() {
           onLayerVisibilityChange={(index, visible) =>
             runCommand(() => invoke("set_raster_visible", { index, visible }), null)
           }
-          onMoveModeChange={(index, enabled) =>
+          onEditModeChange={(kind: RasterEditKind, index, enabled) =>
             runCommand(
               () =>
                 invoke("set_raster_edit_mode", {
-                  kind: "move",
+                  kind,
                   index: enabled ? index : null,
                 }),
               null

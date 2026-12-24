@@ -14,7 +14,7 @@ use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
 use crate::mesh::{axes_lines, selection_outline};
 use crate::panel::{PanelError, PanelReply, RasterEditModeDto, SceneSnapshot};
 use crate::raster::{self, DecodedImage};
-use crate::raster_edit::{RasterEditKind, RasterEditState};
+use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
 use crate::renderer::{RenderError, Renderer};
 use crate::scene::{GRID_VIEW_CELLS, RasterLayer, Rect, SceneDocument, SURFACE_Z};
 
@@ -524,9 +524,11 @@ impl App {
     /// Удаляет слой по индексу из документа и GPU; выбор переходит к слою,
     /// занявшему удалённую позицию, список пустеет — выбор сбрасывается.
     fn delete_layer(&mut self, index: usize) -> Result<(), PanelError> {
-        if self.scene.remove_raster_layer(index).is_none() {
+        if index >= self.scene.raster_layers.len() {
             return Err(PanelError::InvalidLayerIndex { index });
         }
+        self.rollback_active_raster_drag();
+        self.scene.remove_raster_layer(index);
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
         }
@@ -555,6 +557,7 @@ impl App {
         if let Some(edit) = &self.raster_edit
             && !self.scene.is_raster_layer_drawn(edit.layer)
         {
+            self.rollback_active_raster_drag();
             self.raster_edit = None;
         }
     }
@@ -584,11 +587,15 @@ impl App {
     }
 
     /// Включает режим редактирования (`Some(index)`) на слое документа или
-    /// выключает его (`None`). Включение выбирает слой и отбрасывает прошлый
-    /// жест; выключение сохраняет положение слоя и текущий выбор.
+    /// выключает его (`None`). Режимы взаимоисключающие: включение нового
+    /// инструмента заменяет предыдущий, выбирает слой и завершает незаконченный
+    /// жест (с откатом недоведённого поворота). Выключение сохраняет выбор.
     fn set_raster_edit_mode(&mut self, kind: RasterEditKind, index: Option<usize>) -> PanelReply {
         match index {
-            None => self.raster_edit = None,
+            None => {
+                self.rollback_active_raster_drag();
+                self.raster_edit = None;
+            }
             Some(index) => {
                 if index >= self.scene.raster_layers.len() {
                     return Err(PanelError::InvalidLayerIndex { index });
@@ -596,6 +603,7 @@ impl App {
                 if !self.scene.is_raster_layer_drawn(index) {
                     return Err(PanelError::LayerNotVisible { index });
                 }
+                self.rollback_active_raster_drag();
                 self.selected_layer = Some(index);
                 self.raster_edit = Some(RasterEditState::new(kind, index));
             }
@@ -605,9 +613,11 @@ impl App {
     }
 
     /// Выключает активный режим редактирования (кнопка панели или `Esc` в окне
-    /// сцены) и сообщает панели обновлённый снимок.
+    /// сцены), откатывает незаконченный жест поворота и сообщает панели свежий снимок.
     fn exit_raster_edit_mode(&mut self) {
-        if self.raster_edit.take().is_some() {
+        if self.raster_edit.is_some() {
+            self.rollback_active_raster_drag();
+            self.raster_edit = None;
             if let Some(window) = &self.window {
                 window.set_cursor(CursorIcon::Default);
             }
@@ -615,16 +625,36 @@ impl App {
         }
     }
 
-    /// Сбрасывает только незавершённое перетаскивание (потеря фокуса окна).
+    /// Сбрасывает незавершённое перетаскивание при потере фокуса окна
+    /// (незаконченный поворот откатывается к углу нажатия, режим не выключается).
     fn cancel_raster_drag(&mut self) {
-        if let Some(edit) = &mut self.raster_edit
-            && edit.is_dragging()
-        {
-            edit.end_drag();
+        if self.rollback_active_raster_drag() {
             if let Some(window) = &self.window {
                 window.set_cursor(CursorIcon::Default);
             }
+            self.after_scene_mutation();
         }
+    }
+
+    /// Отменяет незаконченный жест с откатом угла поворота к моменту нажатия:
+    /// обновляет вершинный буфер на GPU и рамку выделения без события панели.
+    /// Возвращает `true`, если активный жест был отменён.
+    fn rollback_active_raster_drag(&mut self) -> bool {
+        let Some(edit) = &mut self.raster_edit else {
+            return false;
+        };
+        let index = edit.layer;
+        let Some(layer) = self.scene.raster_layers.get_mut(index) else {
+            return false;
+        };
+        if !edit.rollback_drag(layer) {
+            return false;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.update_raster_geometry(index, layer.quad_corners(), layer.opacity);
+        }
+        self.sync_selection();
+        true
     }
 
     /// Точка плоскости `SURFACE_Z` под текущим курсором окна, если луч её
@@ -649,19 +679,32 @@ impl App {
             return false;
         }
         let target = edit.layer;
+        let Some(renderer) = &self.renderer else {
+            return false;
+        };
+        let (_, height) = renderer.viewport_size();
+        let Some(cursor) = self.cursor_position else {
+            return false;
+        };
         let Some(point) = self.cursor_ground_point() else {
             return false;
         };
+        let start = DragStart {
+            point,
+            cursor_y: cursor.1,
+            viewport_height: height as f32,
+        };
         let layer = &self.scene.raster_layers[target];
         if let Some(edit) = &mut self.raster_edit {
-            return edit.begin_drag(layer, point);
+            return edit.begin_drag(layer, start);
         }
         false
     }
 
-    /// Переносит целевой слой за точкой плоскости XY во время активного жеста:
-    /// обновляет документ и вершинный буфер на GPU без перечтения текстуры.
-    fn drag_raster_to_point(&mut self, point: glam::Vec2) -> bool {
+    /// Обновляет целевой слой во время активного жеста (перенос в точку XY
+    /// плоскости или поворот по экранной `cursor_y`): записывает вершины квада
+    /// на GPU без перечтения текстуры и синхронизирует рамку выделения.
+    fn update_raster_drag(&mut self, point: Option<glam::Vec2>, cursor_y: f32) -> bool {
         let Some(edit) = &mut self.raster_edit else {
             return false;
         };
@@ -672,7 +715,7 @@ impl App {
         let Some(layer) = self.scene.raster_layers.get_mut(index) else {
             return false;
         };
-        if !edit.update_drag(layer, point) {
+        if !edit.update_drag(layer, point, cursor_y) {
             return false;
         }
         if let Some(renderer) = &mut self.renderer {
@@ -682,8 +725,8 @@ impl App {
         true
     }
 
-    /// Завершает перетаскивание отпусканием левой кнопки: позиция фиксируется,
-    /// панель получает снимок с новыми границами слоя.
+    /// Завершает перетаскивание отпусканием левой кнопки: позиция или угол
+    /// фиксируются, панель получает снимок с новыми данными слоя.
     fn end_raster_drag(&mut self) -> bool {
         let was_dragging = self.raster_edit.as_ref().is_some_and(RasterEditState::is_dragging);
         if let Some(edit) = &mut self.raster_edit {
@@ -1049,13 +1092,15 @@ impl ApplicationHandler<EngineCommand> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_position = Some((position.x as f32, position.y as f32));
+                let cursor_y = position.y as f32;
+                self.cursor_position = Some((position.x as f32, cursor_y));
                 if self.is_focused
                     && self.raster_edit.as_ref().is_some_and(RasterEditState::is_dragging)
-                    && let Some(point) = self.cursor_ground_point()
-                    && self.drag_raster_to_point(point)
                 {
-                    window.request_redraw();
+                    let point = self.cursor_ground_point();
+                    if self.update_raster_drag(point, cursor_y) {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -1690,12 +1735,14 @@ mod tests {
         let layer_for_hit = app.scene.raster_layers[1].clone();
         assert!(!layer_for_hit.contains_point(glam::Vec2::new(900.0, 0.0)));
         let mut edit = app.raster_edit.take().unwrap();
-        assert!(!edit.begin_drag(&layer_for_hit, glam::Vec2::new(900.0, 0.0)));
-        assert!(edit.begin_drag(&layer_for_hit, glam::Vec2::new(300.0, 100.0)));
+        let miss = DragStart { point: glam::Vec2::new(900.0, 0.0), cursor_y: 0.0, viewport_height: 720.0 };
+        let hit = DragStart { point: glam::Vec2::new(300.0, 100.0), cursor_y: 0.0, viewport_height: 720.0 };
+        assert!(!edit.begin_drag(&layer_for_hit, miss));
+        assert!(edit.begin_drag(&layer_for_hit, hit));
         app.raster_edit = Some(edit);
 
         // Ведём слой на (450, 250): сдвиг (+150, +150).
-        assert!(app.drag_raster_to_point(glam::Vec2::new(450.0, 250.0)));
+        assert!(app.update_raster_drag(Some(glam::Vec2::new(450.0, 250.0)), 0.0));
         let target = &app.scene.raster_layers[1];
         assert!((target.center() - glam::Vec2::new(150.0, 150.0)).length() < 1e-4);
         for corner in target.quad_corners() {
@@ -1706,14 +1753,15 @@ mod tests {
 
         // Потеря фокуса сбрасывает жест, но режим остаётся активным.
         app.cancel_raster_drag();
-        assert!(!app.drag_raster_to_point(glam::Vec2::new(800.0, 800.0)));
+        assert!(!app.update_raster_drag(Some(glam::Vec2::new(800.0, 800.0)), 0.0));
         assert!(app.raster_edit.is_some());
         assert_eq!(app.scene.raster_layers[1].center(), glam::Vec2::new(150.0, 150.0));
 
         // Новый захват (теперь в новом месте) и выход по Esc: позиция и выбор сохраняются.
         let layer = app.scene.raster_layers[1].clone();
-        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, layer.center()));
-        assert!(app.drag_raster_to_point(glam::Vec2::new(250.0, 150.0)));
+        let center_press = DragStart { point: layer.center(), cursor_y: 0.0, viewport_height: 720.0 };
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, center_press));
+        assert!(app.update_raster_drag(Some(glam::Vec2::new(250.0, 150.0)), 0.0));
         app.exit_raster_edit_mode(); // путь клавиши Escape
         assert_eq!(app.raster_edit, None);
         assert_eq!(app.selected_layer, Some(1));
@@ -1756,6 +1804,133 @@ mod tests {
             .expect("луч пересекает плоскость");
         assert!(!scene.contains_xy(point.extend(SURFACE_Z)));
         assert_eq!(pointer_ground_point(&camera, (0, 0), (0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn rotate_and_move_modes_are_mutually_exclusive_and_tracked_in_snapshot() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["низ", "верх"]);
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Move,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 0 })
+        );
+
+        // Включение «Поворот» заменяет «Перемещение» (и на другом слое — тем более).
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Rotate,
+            index: Some(1),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Rotate, layer: 1 })
+        );
+        assert_eq!(snapshot.selected, Some(1));
+        assert_eq!(app.raster_edit.as_ref().map(|e| e.kind), Some(RasterEditKind::Rotate));
+
+        // Повторное включение «Перемещение» возвращает Move — одновременно
+        // активен только один инструмент.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Move,
+            index: Some(1),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 1 })
+        );
+    }
+
+    #[test]
+    fn rotate_drag_release_fixes_angle_esc_rolls_back_and_updates_snapshot() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а"]);
+        app.scene.raster_layers[0].rotation = 10f32.to_radians();
+
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Rotate,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+
+        // Жест 1: захват на картинке, сдвиг вверх на полвьюпорта (720 / 2 = 360 px) = +22.5°.
+        let start = DragStart {
+            point: glam::Vec2::new(20.0, 5.0),
+            cursor_y: 600.0,
+            viewport_height: 720.0,
+        };
+        let layer = app.scene.raster_layers[0].clone();
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, start));
+        // Повороту не нужна точка плоскости (None): работает даже у горизонта.
+        assert!(app.update_raster_drag(None, 600.0 - 360.0));
+        let rotated = app.scene.raster_layers[0].rotation.to_degrees();
+        assert!((rotated - 32.5).abs() < 1e-3, "угол после жеста: {rotated}");
+        // Поворот идёт вокруг центра слоя и на Z = 0.
+        assert_eq!(app.scene.raster_layers[0].center(), layer.center());
+        for corner in app.scene.raster_layers[0].quad_corners() {
+            assert_eq!(corner.z, SURFACE_Z);
+        }
+
+        // Отпускание кнопки фиксирует угол и шлёт снимок с новым углом.
+        assert!(app.end_raster_drag());
+        assert!(!app.end_raster_drag(), "повторное отпускание — пустое");
+        assert!((app.scene.raster_layers[0].rotation.to_degrees() - 32.5).abs() < 1e-3);
+        assert_eq!(app.snapshot().layers[0].rotation, app.scene.raster_layers[0].rotation_degrees());
+
+        // Жест 2 отменяется Esc: угол откатывается к 32.5°, режим выключается,
+        // а панель получает событие SceneChanged с откатанным углом.
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        app.event_sink = Some(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+        let layer = app.scene.raster_layers[0].clone();
+        let before_esc = DragStart { point: glam::Vec2::ZERO, cursor_y: 200.0, viewport_height: 720.0 };
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, before_esc));
+        assert!(app.update_raster_drag(None, 600.0)); // вниз на 400 px -> -25°
+        app.exit_raster_edit_mode(); // путь клавиши Escape
+        assert!(app.raster_edit.is_none());
+        assert!((app.scene.raster_layers[0].rotation.to_degrees() - 32.5).abs() < 1e-3);
+        {
+            let events = events.lock().expect("блокировка событий");
+            let Some(EngineEvent::SceneChanged(snapshot)) = events.last() else {
+                panic!("после Esc должно быть событие SceneChanged");
+            };
+            assert_eq!(snapshot.edit_mode, None);
+            assert!(
+                (snapshot.layers[0].rotation - 32.5).abs() < 1e-3,
+                "угол в снимке: {}",
+                snapshot.layers[0].rotation
+            );
+        }
+
+        // Жест 3 (снова включаем «Поворот»): потеря фокуса откатывает угол,
+        // но сам режим остаётся включённым.
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Rotate,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+        let layer = app.scene.raster_layers[0].clone();
+        let up_press = DragStart { point: glam::Vec2::ZERO, cursor_y: 560.0, viewport_height: 720.0 };
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, up_press));
+        assert!(app.update_raster_drag(None, 200.0)); // вверх на 360 px -> +22.5°
+        assert!((app.scene.raster_layers[0].rotation.to_degrees() - 55.0).abs() < 1e-3);
+        app.cancel_raster_drag(); // путь потери фокуса
+        assert!(!app.raster_edit.as_ref().unwrap().is_dragging());
+        assert!(app.raster_edit.is_some(), "потеря фокуса не выключает режим");
+        assert!((app.scene.raster_layers[0].rotation.to_degrees() - 32.5).abs() < 1e-3);
     }
 
     #[test]

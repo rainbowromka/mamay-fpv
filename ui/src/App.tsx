@@ -138,6 +138,7 @@ export default function App() {
   const showSurface = snapshot?.show_surface ?? true;
   const showGrid = snapshot?.show_grid ?? true;
   const showRasters = snapshot?.show_rasters ?? true;
+  const editMode = snapshot?.edit_mode ?? null;
   const engineReady = state.kind === "running";
 
   return (
@@ -196,6 +197,7 @@ export default function App() {
           showRasters={showRasters}
           layers={layers}
           selected={selected}
+          editMode={editMode}
           busy={busy}
           engineReady={engineReady}
           actionMessage={actionMessage}
@@ -216,6 +218,16 @@ export default function App() {
           }
           onLayerVisibilityChange={(index, visible) =>
             runCommand(() => invoke("set_raster_visible", { index, visible }), null)
+          }
+          onMoveModeChange={(index, enabled) =>
+            runCommand(
+              () =>
+                invoke("set_raster_edit_mode", {
+                  kind: "move",
+                  index: enabled ? index : null,
+                }),
+              null
+            )
           }
         />
       )}

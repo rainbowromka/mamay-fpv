@@ -5,5 +5,6 @@ pub mod mesh;
 pub mod panel;
 pub mod picking;
 pub mod raster;
+pub mod raster_edit;
 pub mod renderer;
 pub mod scene;

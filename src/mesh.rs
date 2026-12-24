@@ -47,33 +47,29 @@ impl RasterVertex {
 /// Индексы квада растрового слоя: два треугольника по четырём углам.
 pub const RASTER_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
 
-/// Цвет рамки выделенного растрового слоя.
-const SELECTION_COLOR: Vec3 = Vec3::new(1.0, 0.75, 0.10);
+/// Цвет рамки выделенного растрового слоя — красный.
+pub const SELECTION_COLOR: Vec3 = Vec3::new(1.0, 0.08, 0.08);
 
-/// Вершины горизонтального квада слоя в границах `bounds` на высоте `z`.
-/// Изображение читается построчно сверху вниз (первый пиксель — левый верх),
-/// поэтому текстурная координата v = 0 соответствует дальней от оси X
-/// стороне `max_y`, а v = 1 — ближней `min_y`: изображение не перевёрнуто.
-pub fn raster_quad_vertices(bounds: crate::scene::Rect, z: f32, opacity: f32) -> [RasterVertex; 4] {
+/// Вершины горизонтального квада слоя по четырём (возможно, повёрнутым) углам
+/// `corners` на высоте `z`. Порядок углов — как у `RasterLayer::quad_corners`:
+/// низ-лево, низ-право, верх-право, верх-лево в локальных осях изображения.
+/// Изображение читается построчно сверху вниз, поэтому UV жёстко привязаны
+/// к углам: при повороте картинка поворачивается вместе с геометрией.
+pub fn raster_quad_vertices(corners: [Vec3; 4], z: f32, opacity: f32) -> [RasterVertex; 4] {
     let color = Vec4::new(1.0, 1.0, 1.0, opacity.clamp(0.0, 1.0));
     [
-        RasterVertex::new(Vec3::new(bounds.min_x, bounds.min_y, z), (0.0, 1.0), color),
-        RasterVertex::new(Vec3::new(bounds.max_x, bounds.min_y, z), (1.0, 1.0), color),
-        RasterVertex::new(Vec3::new(bounds.max_x, bounds.max_y, z), (1.0, 0.0), color),
-        RasterVertex::new(Vec3::new(bounds.min_x, bounds.max_y, z), (0.0, 0.0), color),
+        RasterVertex::new(Vec3::new(corners[0].x, corners[0].y, z), (0.0, 1.0), color),
+        RasterVertex::new(Vec3::new(corners[1].x, corners[1].y, z), (1.0, 1.0), color),
+        RasterVertex::new(Vec3::new(corners[2].x, corners[2].y, z), (1.0, 0.0), color),
+        RasterVertex::new(Vec3::new(corners[3].x, corners[3].y, z), (0.0, 0.0), color),
     ]
 }
 
-/// Замкнутая рамка по границам прямоугольника на высоте `z`: подсветка
-/// выбранного растрового слоя (четыре сегмента по два конца).
-pub fn selection_outline(bounds: crate::scene::Rect, z: f32) -> [LineVertex; 8] {
+/// Замкнутая рамка по четырём углам слоя на высоте `z`: подсветка выбранного
+/// растрового слоя (четыре сегмента по два конца).
+pub fn selection_outline(corners: [Vec3; 4], z: f32) -> [LineVertex; 8] {
     let color = SELECTION_COLOR.extend(1.0);
-    let corners = [
-        Vec3::new(bounds.min_x, bounds.min_y, z),
-        Vec3::new(bounds.max_x, bounds.min_y, z),
-        Vec3::new(bounds.max_x, bounds.max_y, z),
-        Vec3::new(bounds.min_x, bounds.max_y, z),
-    ];
+    let corners = corners.map(|corner| Vec3::new(corner.x, corner.y, z));
     let mut lines = [LineVertex::new(Vec3::ZERO, color); 8];
     for index in 0..4 {
         lines[index * 2] = LineVertex::new(corners[index], color);
@@ -160,14 +156,20 @@ mod tests {
     #[test]
     fn raster_quad_maps_image_top_to_far_side() {
         let bounds = crate::scene::Rect::new(-100.0, -50.0, 100.0, 50.0);
-        let quad = raster_quad_vertices(bounds, 0.01, 0.8);
+        let corners = [
+            Vec3::new(bounds.min_x, bounds.min_y, 0.0),
+            Vec3::new(bounds.max_x, bounds.min_y, 0.0),
+            Vec3::new(bounds.max_x, bounds.max_y, 0.0),
+            Vec3::new(bounds.min_x, bounds.max_y, 0.0),
+        ];
+        let quad = raster_quad_vertices(corners, 0.0, 0.8);
         assert_eq!(quad.len(), 4);
         assert!(indices_are_valid(&RASTER_INDICES, quad.len()));
-        // Углы квада совпадают с границами.
-        assert_eq!(Vec3::from_array(quad[0].position), Vec3::new(-100.0, -50.0, 0.01));
-        assert_eq!(Vec3::from_array(quad[1].position), Vec3::new(100.0, -50.0, 0.01));
-        assert_eq!(Vec3::from_array(quad[2].position), Vec3::new(100.0, 50.0, 0.01));
-        assert_eq!(Vec3::from_array(quad[3].position), Vec3::new(-100.0, 50.0, 0.01));
+        // Углы квада совпадают с переданными углами, Z строго 0.
+        for (vertex, corner) in quad.iter().zip(corners) {
+            assert_eq!(Vec3::from_array(vertex.position), corner);
+            assert_eq!(vertex.position[2], 0.0);
+        }
         // Верх изображения (v = 0) — у дальней стороны max_y, низ (v = 1) — у min_y.
         assert_eq!(quad[0].uv, [0.0, 1.0]);
         assert_eq!(quad[1].uv, [1.0, 1.0]);
@@ -192,15 +194,48 @@ mod tests {
     }
 
     #[test]
-    fn selection_outline_is_closed_loop_over_bounds() {
-        let bounds = crate::scene::Rect::new(-10.0, -20.0, 30.0, 40.0);
-        let outline = selection_outline(bounds, 0.5);
+    fn raster_quad_uv_stay_attached_to_rotated_corners() {
+        use std::f32::consts::FRAC_PI_2;
+        let mut layer = crate::scene::RasterLayer::new(
+            "п".to_owned(),
+            std::path::Path::new("a.png").to_path_buf(),
+            100,
+            50,
+        );
+        layer.rotation = FRAC_PI_2;
+        layer.translate(300.0, -200.0);
+        let quad = raster_quad_vertices(layer.quad_corners(), 0.0, 1.0);
+        for (vertex, corner) in quad.iter().zip(layer.quad_corners()) {
+            assert!((Vec3::from_array(vertex.position) - corner).length() < 1e-4);
+        }
+        assert_eq!(quad[0].uv, [0.0, 1.0]);
+        assert_eq!(quad[2].uv, [1.0, 0.0]);
+        // Площадь треугольников ненулевая и обход остаётся против часовой (+Z).
+        let vertices: Vec<Vertex> = quad
+            .iter()
+            .map(|v| Vertex { position: Vec3::from_array(v.position), normal: Vec3::Z })
+            .collect();
+        assert!(triangles_have_area(&vertices, &RASTER_INDICES));
+        let normal = (vertices[1].position - vertices[0].position)
+            .cross(vertices[2].position - vertices[0].position);
+        assert!(normal.z > 0.0, "квад вывернулся при повороте: {normal:?}");
+    }
+
+    #[test]
+    fn selection_outline_is_closed_red_loop_over_corners() {
+        let corners = [
+            Vec3::new(-10.0, -20.0, 0.0),
+            Vec3::new(30.0, -20.0, 0.0),
+            Vec3::new(30.0, 40.0, 0.0),
+            Vec3::new(-10.0, 40.0, 0.0),
+        ];
+        let outline = selection_outline(corners, 0.0);
         assert_eq!(outline.len(), 8);
-        // Каждый сегмент замыкается на следующий: конец = началу следующего,
-        // последний замыкается на первый.
         for pair in outline.as_chunks::<2>().0 {
             assert_eq!(pair[0].color, pair[1].color);
             assert_eq!(pair[0].color[3], 1.0);
+            // Рамка красная: R заметно выше G и B.
+            assert!(pair[0].color[0] > 0.9 && pair[0].color[1] < 0.2 && pair[0].color[2] < 0.2);
         }
         for index in 0..4 {
             let end = Vec3::from_array(outline[index * 2 + 1].position);
@@ -208,7 +243,7 @@ mod tests {
             assert_eq!(end, next, "рамка не замкнута в сегменте {index}");
         }
         for vertex in outline {
-            assert!((vertex.position[2] - 0.5).abs() < 1e-6);
+            assert_eq!(vertex.position[2], 0.0);
             assert!(
                 (vertex.position[0] == -10.0 || vertex.position[0] == 30.0)
                     || (vertex.position[1] == -20.0 || vertex.position[1] == 40.0)

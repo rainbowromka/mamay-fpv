@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use serde::Serialize;
 
 use crate::raster::RasterError;
+use crate::raster_edit::RasterEditKind;
 use crate::scene::{Rect, SceneDocument};
 
 /// Прямоугольник границ слоя в плоскости XY в метрах.
@@ -47,27 +48,48 @@ pub struct RasterLayerDto {
     pub opacity: f32,
     /// Индивидуальная видимость слоя (собственная галочка растра).
     pub visible: bool,
-    /// Границы слоя на карте в метрах.
+    /// Границы слоя на карте в метрах (осевой прямоугольник до поворота).
     pub bounds: RectDto,
+    /// Угол поворота вокруг центра в градусах, приведённый к `0…360`.
+    pub rotation: f32,
 }
 
-/// Снимок состояния сцены для панели: флаги видимости, слои и выбранный.
+/// Активный режим редактирования растра в снимке: какой инструмент включён
+/// и на каком слое (индекс документа/GPU, не позиция в списке панели).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RasterEditModeDto {
+    pub kind: RasterEditKind,
+    pub layer: usize,
+}
+
+/// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
+/// режим редактирования растра.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SceneSnapshot {
     pub show_surface: bool,
     pub show_grid: bool,
     pub show_rasters: bool,
+    /// Слои от верхнего на сцене к нижнему: верхний на сцене (рисуемый последним
+    /// из `raster_layers`) стоит первым в списке панели. Поле `index` каждого
+    /// DTO остаётся индексом документа/GPU для команд панели.
     pub layers: Vec<RasterLayerDto>,
     pub selected: Option<usize>,
+    pub edit_mode: Option<RasterEditModeDto>,
 }
 
 impl SceneSnapshot {
-    /// Строит снимок из документа сцены и текущего выбранного индекса.
-    pub fn from_document(scene: &SceneDocument, selected: Option<usize>) -> Self {
+    /// Строит снимок из документа сцены, выбранного индекса документа и
+    /// активного режима редактирования растра.
+    pub fn from_document(
+        scene: &SceneDocument,
+        selected: Option<usize>,
+        edit_mode: Option<RasterEditModeDto>,
+    ) -> Self {
         let layers = scene
             .raster_layers
             .iter()
             .enumerate()
+            .rev()
             .map(|(index, layer)| RasterLayerDto {
                 index,
                 name: layer.name.clone(),
@@ -75,6 +97,7 @@ impl SceneSnapshot {
                 opacity: layer.opacity,
                 visible: layer.visible,
                 bounds: layer.bounds.into(),
+                rotation: layer.rotation_degrees(),
             })
             .collect();
         Self {
@@ -83,6 +106,7 @@ impl SceneSnapshot {
             show_rasters: scene.show_rasters,
             layers,
             selected,
+            edit_mode,
         }
     }
 }
@@ -94,6 +118,8 @@ pub enum PanelError {
     NoSceneWindow,
     /// Индекс слоя вне списка документа.
     InvalidLayerIndex { index: usize },
+    /// Слой скрыт собственной или общей галочкой: редактирование мышью недоступно.
+    LayerNotVisible { index: usize },
     /// Ошибка загрузки растрового изображения.
     Raster(RasterError),
 }
@@ -106,6 +132,9 @@ impl fmt::Display for PanelError {
             }
             Self::InvalidLayerIndex { index } => {
                 write!(f, "слоя с индексом {index} нет в документе сцены")
+            }
+            Self::LayerNotVisible { index } => {
+                write!(f, "слой {index} скрыт: сначала включите его видимость")
             }
             Self::Raster(error) => write!(f, "{error}"),
         }
@@ -135,7 +164,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn snapshot_lists_layers_in_document_order() {
+    fn snapshot_lists_top_layer_first_with_document_indices() {
         let mut scene = SceneDocument::new();
         scene.add_raster_layer(RasterLayer::new(
             "орто".to_owned(),
@@ -150,32 +179,40 @@ mod tests {
             600,
         );
         second.set_opacity(0.5);
+        second.rotation = std::f32::consts::FRAC_PI_2;
         scene.add_raster_layer(second);
 
-        let snapshot = SceneSnapshot::from_document(&scene, Some(1));
+        let snapshot = SceneSnapshot::from_document(&scene, Some(0), None);
         assert!(snapshot.show_surface);
         assert!(snapshot.show_grid);
         assert!(snapshot.show_rasters);
         assert_eq!(snapshot.layers.len(), 2);
-        assert_eq!(snapshot.layers[0].index, 0);
-        assert_eq!(snapshot.layers[0].name, "орто");
-        assert_eq!(snapshot.layers[0].path, "ortho.png");
-        assert_eq!(snapshot.layers[0].opacity, 1.0);
+        // Первый в списке панели — последний добавленный (верхний на сцене),
+        // но его индекс команды остаётся индексом документа.
+        assert_eq!(snapshot.layers[0].index, 1);
+        assert_eq!(snapshot.layers[0].name, "карта");
+        assert_eq!(snapshot.layers[0].path, "map.jpg");
+        assert_eq!(snapshot.layers[0].opacity, 0.5);
+        assert_eq!(snapshot.layers[0].rotation, 90.0);
         assert!(snapshot.layers[0].visible);
-        assert_eq!(snapshot.layers[1].index, 1);
-        assert_eq!(snapshot.layers[1].opacity, 0.5);
-        assert_eq!(snapshot.selected, Some(1));
-        // Границы первого слоя: 2000×1000 вписано в 1000 м по ширине.
-        assert!((snapshot.layers[0].bounds.max_x - 500.0).abs() < 1e-3);
-        assert!((snapshot.layers[0].bounds.max_y - 250.0).abs() < 1e-3);
+        assert_eq!(snapshot.layers[1].index, 0);
+        assert_eq!(snapshot.layers[1].name, "орто");
+        assert_eq!(snapshot.layers[1].opacity, 1.0);
+        assert_eq!(snapshot.layers[1].rotation, 0.0);
+        assert_eq!(snapshot.selected, Some(0));
+        assert_eq!(snapshot.edit_mode, None);
+        // Границы первого в документе слоя: 2000×1000 вписано в 1000 м по ширине.
+        assert!((snapshot.layers[1].bounds.max_x - 500.0).abs() < 1e-3);
+        assert!((snapshot.layers[1].bounds.max_y - 250.0).abs() < 1e-3);
     }
 
     #[test]
     fn snapshot_of_empty_scene_has_no_layers_and_no_selection() {
         let scene = SceneDocument::new();
-        let snapshot = SceneSnapshot::from_document(&scene, None);
+        let snapshot = SceneSnapshot::from_document(&scene, None, None);
         assert!(snapshot.layers.is_empty());
         assert_eq!(snapshot.selected, None);
+        assert_eq!(snapshot.edit_mode, None);
     }
 
     #[test]
@@ -187,20 +224,26 @@ mod tests {
             100,
             100,
         ));
-        let value = serde_json::to_value(SceneSnapshot::from_document(&scene, Some(0)))
+        let edit_mode = Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 0 });
+        let value = serde_json::to_value(SceneSnapshot::from_document(&scene, Some(0), edit_mode))
             .expect("снимок сериализуется");
         assert_eq!(value["selected"], serde_json::json!(0));
         assert_eq!(value["show_surface"], serde_json::json!(true));
         assert_eq!(value["show_grid"], serde_json::json!(true));
         assert_eq!(value["show_rasters"], serde_json::json!(true));
+        assert_eq!(value["edit_mode"], serde_json::json!({"kind": "move", "layer": 0}));
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], serde_json::json!(0));
         assert_eq!(layer["name"], serde_json::json!("а"));
         assert_eq!(layer["path"], serde_json::json!("a.png"));
         assert_eq!(layer["opacity"], serde_json::json!(1.0));
         assert_eq!(layer["visible"], serde_json::json!(true));
+        assert_eq!(layer["rotation"], serde_json::json!(0.0));
         assert!(layer["bounds"]["min_x"].is_number());
         assert!(layer["bounds"]["max_y"].is_number());
+
+        let idle = serde_json::to_value(SceneSnapshot::from_document(&scene, None, None)).unwrap();
+        assert_eq!(idle["edit_mode"], serde_json::Value::Null);
     }
 
     #[test]
@@ -208,7 +251,7 @@ mod tests {
         let mut scene = SceneDocument::new();
         scene.show_surface = false;
         scene.show_grid = false;
-        let snapshot = SceneSnapshot::from_document(&scene, None);
+        let snapshot = SceneSnapshot::from_document(&scene, None, None);
         assert!(!snapshot.show_surface);
         assert!(!snapshot.show_grid);
         let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
@@ -230,17 +273,19 @@ mod tests {
         scene.show_rasters = false;
         scene.set_raster_layer_visible(0, false);
 
-        let snapshot = SceneSnapshot::from_document(&scene, Some(1));
+        let snapshot = SceneSnapshot::from_document(&scene, Some(1), None);
         assert!(!snapshot.show_rasters);
-        assert!(!snapshot.layers[0].visible);
-        assert!(snapshot.layers[1].visible);
+        assert!(snapshot.layers[0].visible);
+        assert!(!snapshot.layers[1].visible);
+        assert_eq!(snapshot.layers[0].index, 1);
+        assert_eq!(snapshot.layers[1].index, 0);
         assert_eq!(snapshot.layers.len(), 2);
         assert_eq!(snapshot.selected, Some(1));
 
         let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
         assert_eq!(value["show_rasters"], serde_json::json!(false));
-        assert_eq!(value["layers"][0]["visible"], serde_json::json!(false));
-        assert_eq!(value["layers"][1]["visible"], serde_json::json!(true));
+        assert_eq!(value["layers"][0]["visible"], serde_json::json!(true));
+        assert_eq!(value["layers"][1]["visible"], serde_json::json!(false));
     }
 
     #[test]
@@ -248,6 +293,8 @@ mod tests {
         assert!(PanelError::NoSceneWindow.to_string().contains("окно сцены"));
         let invalid = PanelError::InvalidLayerIndex { index: 7 }.to_string();
         assert!(invalid.contains('7'), "нет индекса: {invalid}");
+        let hidden = PanelError::LayerNotVisible { index: 2 }.to_string();
+        assert!(hidden.contains('2') && hidden.contains("скрыт"), "текст: {hidden}");
         let raster = PanelError::from(RasterError::Io {
             path: Path::new("x.png").to_path_buf(),
             details: "нет доступа".to_owned(),

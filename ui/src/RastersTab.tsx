@@ -1,10 +1,11 @@
 import RasterCard from "./RasterCard";
-import type { RasterLayerDto } from "./types";
+import type { RasterEditModeDto, RasterLayerDto } from "./types";
 
 type RastersTabProps = {
   showRasters: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
+  editMode: RasterEditModeDto | null;
   busy: boolean;
   engineReady: boolean;
   actionMessage: string | null;
@@ -13,12 +14,14 @@ type RastersTabProps = {
   onSelect: (layer: RasterLayerDto) => void;
   onDelete: (index: number) => void;
   onLayerVisibilityChange: (index: number, visible: boolean) => void;
+  onMoveModeChange: (index: number, enabled: boolean) => void;
 };
 
 export default function RastersTab({
   showRasters,
   layers,
   selected,
+  editMode,
   busy,
   engineReady,
   actionMessage,
@@ -27,6 +30,7 @@ export default function RastersTab({
   onSelect,
   onDelete,
   onLayerVisibilityChange,
+  onMoveModeChange,
 }: RastersTabProps) {
   return (
     <section className="rasters">
@@ -41,7 +45,7 @@ export default function RastersTab({
       </label>
       <p className="hint">
         Общая видимость всех растровых слоёв. Снятие галочки скрывает все растры сразу, но сохраняет
-        список и их индивидуальные галочки.
+        список и их индивидуальные галочки. Сверху в списке — верхний растр на сцене.
       </p>
 
       <div className="rasters-header">
@@ -61,16 +65,23 @@ export default function RastersTab({
         </p>
       ) : (
         <ul className="layer-list">
-          {layers.map((layer) => (
-            <RasterCard
-              key={layer.index}
-              layer={layer}
-              selected={layer.index === selected}
-              disabled={busy}
-              onSelect={onSelect}
-              onVisibilityChange={onLayerVisibilityChange}
-            />
-          ))}
+          {layers.map((layer, position) => {
+            const moveActive = editMode?.kind === "move" && editMode.layer === layer.index;
+            return (
+              <RasterCard
+                key={layer.index}
+                layer={layer}
+                rowNumber={position + 1}
+                selected={layer.index === selected}
+                disabled={busy}
+                moveActive={moveActive}
+                moveDisabled={busy || !engineReady || !showRasters || !layer.visible}
+                onSelect={onSelect}
+                onVisibilityChange={onLayerVisibilityChange}
+                onMoveModeChange={onMoveModeChange}
+              />
+            );
+          })}
         </ul>
       )}
 
@@ -87,8 +98,9 @@ export default function RastersTab({
       </div>
       {actionMessage && <p className="action-message">{actionMessage}</p>}
       <p className="hint">
-        Нажатие на строку слоя раскрывает карточку. Горячие клавиши окна сцены: I — импорт,
-        PageUp/PageDown — выбор, Delete — удаление.
+        Нажатие на строку слоя раскрывает карточку. В режиме «Перемещение» тяните растр левой кнопкой
+        мыши за картинку в окне сцены; Esc или повторное нажатие кнопки выключает режим. Горячие
+        клавиши окна сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
       </p>
     </section>
   );

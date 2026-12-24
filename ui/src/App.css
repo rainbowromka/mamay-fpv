@@ -163,6 +163,13 @@ body {
   background: #843935;
 }
 
+.button-active,
+.button-active:hover:not(:disabled) {
+  background: #1f5a3a;
+  border-color: #4caf7d;
+  color: #eafff1;
+}
+
 .rasters-empty {
   margin: 12px 0;
   font-size: 12px;
@@ -299,6 +306,13 @@ body {
 .raster-card-body .layer-meta {
   margin: 2px 0;
   display: block;
+}
+
+.raster-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
 }
 
 .rasters-header {

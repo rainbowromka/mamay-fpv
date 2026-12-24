@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use mamay_fpv::engine::{self, EngineCommand, EngineEvent, SceneWindowGeometry};
 use mamay_fpv::panel::{PanelReply, SceneSnapshot};
+use mamay_fpv::raster_edit::RasterEditKind;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, State};
 use winit::event_loop::EventLoopProxy;
@@ -239,6 +240,24 @@ async fn set_raster_visible(
     .await
 }
 
+/// Включает инструмент редактирования растра `kind` (`"move"`) на слое `index`
+/// или выключает активный режим (`index: null`). Режим хранится в движке.
+#[tauri::command]
+async fn set_raster_edit_mode(
+    state: State<'_, EngineState>,
+    kind: String,
+    index: Option<usize>,
+) -> Result<Value, String> {
+    let kind = RasterEditKind::from_name(&kind)
+        .ok_or_else(|| format!("неизвестный режим редактирования растра: {kind}"))?;
+    send_panel_command(state, |reply| EngineCommand::SetRasterEditMode {
+        kind,
+        index,
+        reply,
+    })
+    .await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -287,7 +306,8 @@ fn main() {
             set_surface_visible,
             set_grid_visible,
             set_rasters_visible,
-            set_raster_visible
+            set_raster_visible,
+            set_raster_edit_mode
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -446,11 +466,13 @@ mod tests {
                     max_x: 500.0,
                     max_y: 250.0,
                 },
+                rotation: 0.0,
             }],
             selected: Some(0),
             show_surface: true,
             show_grid: true,
             show_rasters: true,
+            edit_mode: None,
         }
     }
 
@@ -461,14 +483,30 @@ mod tests {
         assert_eq!(value["show_surface"], json!(true));
         assert_eq!(value["show_grid"], json!(true));
         assert_eq!(value["show_rasters"], json!(true));
+        assert_eq!(value["edit_mode"], Value::Null);
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], json!(0));
         assert_eq!(layer["name"], json!("орто"));
         assert_eq!(layer["path"], json!("ortho.png"));
         assert_eq!(layer["opacity"], json!(1.0));
         assert_eq!(layer["visible"], json!(true));
+        assert_eq!(layer["rotation"], json!(0.0));
         assert_eq!(layer["bounds"]["min_x"], json!(-500.0));
         assert_eq!(layer["bounds"]["max_y"], json!(250.0));
+
+        let mut active = test_snapshot();
+        active.edit_mode = Some(mamay_fpv::panel::RasterEditModeDto {
+            kind: RasterEditKind::Move,
+            layer: 1,
+        });
+        let value = scene_event_payload(&active);
+        assert_eq!(value["edit_mode"], json!({"kind": "move", "layer": 1}));
+    }
+
+    #[test]
+    fn unknown_edit_kind_is_rejected_before_sending() {
+        assert_eq!(RasterEditKind::from_name("scale"), None);
+        assert_eq!(RasterEditKind::from_name("move"), Some(RasterEditKind::Move));
     }
 
     #[test]

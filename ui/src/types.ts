@@ -17,21 +17,34 @@ export type EngineEventPayload = {
 
 export type RectDto = { min_x: number; min_y: number; max_x: number; max_y: number };
 
+export type RasterEditKind = "move";
+
+export type RasterEditModeDto = {
+  kind: RasterEditKind;
+  /** Индекс слоя в документе движка (не позиция в списке панели). */
+  layer: number;
+};
+
 export type RasterLayerDto = {
+  /** Индекс слоя в документе движка для команд (рисуется в порядке индексов). */
   index: number;
   name: string;
   path: string;
   opacity: number;
   visible: boolean;
   bounds: RectDto;
+  /** Угол поворота в градусах (0…360). */
+  rotation: number;
 };
 
 export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
   show_rasters: boolean;
+  /** Слои от верхнего на сцене к нижнему (новый импортированный — первым). */
   layers: RasterLayerDto[];
   selected: number | null;
+  edit_mode: RasterEditModeDto | null;
 };
 
 export type TabId = "surface" | "rasters" | "statuses";

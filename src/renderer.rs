@@ -10,7 +10,7 @@ use crate::mesh::{
     LineVertex, RasterVertex, RASTER_INDICES, Vertex, axes_lines, marker_lines, raster_quad_vertices,
 };
 use crate::raster::DecodedImage;
-use crate::scene::{MAX_GRID_VERTICES, SURFACE_Z, Rect, SceneDocument};
+use crate::scene::{MAX_GRID_VERTICES, SURFACE_Z, SceneDocument};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -471,8 +471,9 @@ impl Renderer {
     }
 
     /// Загружает изображение слоя в текстуру и добавляет GPU-ресурсы в конец
-    /// списка; индекс совпадает с индексом слоя в документе сцены.
-    pub fn add_raster(&mut self, image: &DecodedImage, bounds: Rect, opacity: f32, visible: bool) {
+    /// списка; индекс совпадает с индексом слоя в документе сцены. Квад строится
+    /// по четырём углам слоя (см. `RasterLayer::quad_corners`).
+    pub fn add_raster(&mut self, image: &DecodedImage, corners: [Vec3; 4], opacity: f32, visible: bool) {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raster-texture"),
             size: wgpu::Extent3d {
@@ -524,7 +525,7 @@ impl Renderer {
             ],
         });
 
-        let vertices = raster_quad_vertices(bounds, SURFACE_Z, opacity);
+        let vertices = raster_quad_vertices(corners, SURFACE_Z, opacity);
         let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("raster-vertex-buffer"),
             size: std::mem::size_of_val(&vertices) as u64,
@@ -553,6 +554,23 @@ impl Renderer {
     /// Число загруженных растровых слоев (совпадает с документом сцены).
     pub fn raster_count(&self) -> usize {
         self.rasters.len()
+    }
+
+    /// Обновляет вершинный буфер существующего GPU-растра по индексу документа:
+    /// текстура, bind-группа и порядок отрисовки не меняются, файл не перечитывается.
+    /// Возвращает `false`, если индекса нет среди GPU-слоёв.
+    pub fn update_raster_geometry(
+        &mut self,
+        index: usize,
+        corners: [Vec3; 4],
+        opacity: f32,
+    ) -> bool {
+        let Some(raster) = self.rasters.get(index) else {
+            return false;
+        };
+        let vertices = raster_quad_vertices(corners, SURFACE_Z, opacity);
+        self.queue.write_buffer(&raster.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        true
     }
 
     pub fn render(&mut self) -> Result<(), RenderError> {
@@ -959,8 +977,13 @@ mod tests {
 
     #[test]
     fn raster_quad_vertices_lie_on_surface_plane_z0() {
-        let bounds = Rect::new(-10.0, -20.0, 30.0, 40.0);
-        for vertex in raster_quad_vertices(bounds, SURFACE_Z, 1.0) {
+        let corners = [
+            Vec3::new(-10.0, -20.0, 0.0),
+            Vec3::new(30.0, -20.0, 0.0),
+            Vec3::new(30.0, 40.0, 0.0),
+            Vec3::new(-10.0, 40.0, 0.0),
+        ];
+        for vertex in raster_quad_vertices(corners, SURFACE_Z, 1.0) {
             assert_eq!(vertex.position[2], 0.0);
         }
     }

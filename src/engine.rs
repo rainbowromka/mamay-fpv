@@ -15,6 +15,7 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 
 use crate::app::{self, AppError};
 use crate::panel::{ReplySender, SceneSnapshot};
+use crate::raster_edit::RasterEditKind;
 
 /// Команды панели редактора. Отправляются через `EventLoopProxy` и
 /// выполняются в `App::user_event` в потоке движка. Варианты с `reply`
@@ -49,6 +50,10 @@ pub enum EngineCommand {
     SetRastersVisible { visible: bool, reply: ReplySender },
     /// Включить или выключить индивидуальную видимость растрового слоя.
     SetRasterVisible { index: usize, visible: bool, reply: ReplySender },
+    /// Включить режим редактирования растра `kind` на слое `index` (выбирая
+    /// этот слой) или выключить активный режим (`index: None`, выбор и позиция
+    /// слоя при этом сохраняются).
+    SetRasterEditMode { kind: RasterEditKind, index: Option<usize>, reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },

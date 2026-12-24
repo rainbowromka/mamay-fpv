@@ -111,6 +111,10 @@ pub struct RasterLayer {
     /// Видим ли этот слой сам по себе (общая галочка слоя растров в документе
     /// может скрывать его независимо от этого флага).
     pub visible: bool,
+    /// Угол поворота вокруг центра слоя вокруг оси Z в радианах: положительный
+    /// — против часовой стрелки при взгляде сверху. Может накапливаться без
+    /// ограничения диапазона.
+    pub rotation: f32,
 }
 
 impl RasterLayer {
@@ -126,6 +130,7 @@ impl RasterLayer {
             bounds: Rect::new(-width * 0.5, -height * 0.5, width * 0.5, height * 0.5),
             opacity: 1.0,
             visible: true,
+            rotation: 0.0,
         }
     }
 
@@ -145,6 +150,72 @@ impl RasterLayer {
     /// Для сортировки в списке: номер слоя (с 1) и имя.
     pub fn list_label(&self, index: usize) -> String {
         format!("{}. {}", index + 1, self.name)
+    }
+
+    /// Центр прямоугольника слоя в плоскости XY — центр вращения и переноса.
+    pub fn center(&self) -> Vec2 {
+        Vec2::new(
+            (self.bounds.min_x + self.bounds.max_x) * 0.5,
+            (self.bounds.min_y + self.bounds.max_y) * 0.5,
+        )
+    }
+
+    /// Полуразмеры неповёрнутого прямоугольника слоя по X и Y.
+    pub fn half_size(&self) -> Vec2 {
+        Vec2::new(
+            (self.bounds.max_x - self.bounds.min_x) * 0.5,
+            (self.bounds.max_y - self.bounds.min_y) * 0.5,
+        )
+    }
+
+    /// Четыре повёрнутых угла слоя на высоте `SURFACE_Z` в порядке
+    /// «низ-лево, низ-право, верх-право, верх-лево» неповёрнутого прямоугольника:
+    /// тот же порядок, в котором кваду привязаны UV, поэтому картинка
+    /// поворачивается вместе со своими углами и не отражается.
+    pub fn quad_corners(&self) -> [Vec3; 4] {
+        let half = self.half_size();
+        let center = self.center();
+        let local = [
+            Vec2::new(-half.x, -half.y),
+            Vec2::new(half.x, -half.y),
+            Vec2::new(half.x, half.y),
+            Vec2::new(-half.x, half.y),
+        ];
+        let (sin, cos) = self.rotation.sin_cos();
+        local.map(|corner| {
+            let rotated = Vec2::new(
+                corner.x * cos - corner.y * sin,
+                corner.x * sin + corner.y * cos,
+            );
+            (center + rotated).extend(SURFACE_Z)
+        })
+    }
+
+    /// Попадает ли точка XY в текущий (с учётом `rotation`) прямоугольник слоя:
+    /// точка переводится в локальные оси слоя обратным поворотом.
+    pub fn contains_point(&self, point: Vec2) -> bool {
+        let offset = point - self.center();
+        let (sin, cos) = self.rotation.sin_cos();
+        let local = Vec2::new(
+            offset.x * cos + offset.y * sin,
+            -offset.x * sin + offset.y * cos,
+        );
+        let half = self.half_size();
+        local.x.abs() <= half.x && local.y.abs() <= half.y
+    }
+
+    /// Сдвигает слой в плоскости XY на `(dx, dy)`: прямоугольные границы
+    /// сдвигаются вместе с центром без изменения размеров и угла поворота.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.bounds.min_x += dx;
+        self.bounds.max_x += dx;
+        self.bounds.min_y += dy;
+        self.bounds.max_y += dy;
+    }
+
+    /// Поворот в градусах, приведённый к диапазону `0…360` для отображения.
+    pub fn rotation_degrees(&self) -> f32 {
+        self.rotation.to_degrees().rem_euclid(360.0)
     }
 }
 
@@ -644,6 +715,72 @@ mod tests {
         assert_eq!(scene.raster_layers[0].name, "второй");
         assert_eq!(scene.remove_raster_layer(5), None);
         assert_eq!(scene.raster_layers.len(), 1);
+    }
+
+    #[test]
+    fn quad_corners_at_zero_rotation_match_bounds_on_z0() {
+        let mut layer = RasterLayer::new(
+            "орто".to_owned(),
+            Path::new("a.png").to_path_buf(),
+            200,
+            100,
+        );
+        assert_eq!(layer.rotation, 0.0);
+        layer.translate(30.0, -40.0);
+        let expected = [
+            Vec3::new(layer.bounds.min_x, layer.bounds.min_y, SURFACE_Z),
+            Vec3::new(layer.bounds.max_x, layer.bounds.min_y, SURFACE_Z),
+            Vec3::new(layer.bounds.max_x, layer.bounds.max_y, SURFACE_Z),
+            Vec3::new(layer.bounds.min_x, layer.bounds.max_y, SURFACE_Z),
+        ];
+        assert_eq!(layer.quad_corners(), expected);
+    }
+
+    #[test]
+    fn quad_corners_and_hit_test_respect_rotation_around_center() {
+        // Прямоугольник 4×2 с центром (10, 20); поворот на 90° делает его 2×4.
+        let mut layer = RasterLayer::new(
+            "п".to_owned(),
+            Path::new("a.png").to_path_buf(),
+            4,
+            2,
+        );
+        layer.bounds = Rect::new(-2.0, -1.0, 2.0, 1.0);
+        layer.translate(10.0, 20.0);
+        layer.rotation = std::f32::consts::FRAC_PI_2;
+
+        let corners = layer.quad_corners();
+        // Локальный «низ-лево» (-2, -1) при +90° уходит в (+1, -2) от центра.
+        let expected = [
+            Vec2::new(11.0, 18.0),
+            Vec2::new(11.0, 22.0),
+            Vec2::new(9.0, 22.0),
+            Vec2::new(9.0, 18.0),
+        ];
+        for (corner, expected_xy) in corners.iter().zip(expected) {
+            assert!((corner.truncate() - expected_xy).length() < 1e-4, "{corner:?}");
+            assert_eq!(corner.z, SURFACE_Z);
+        }
+
+        assert!(!layer.bounds.is_empty());
+        assert!(layer.contains_point(Vec2::new(10.0, 21.8)));
+        assert!(layer.contains_point(Vec2::new(10.9, 20.0)));
+        // Точка, попадающая в неповёрнутый прямоугольник, но не в повёрнутый.
+        assert!(!layer.contains_point(Vec2::new(11.8, 20.0)));
+        assert!(!layer.contains_point(Vec2::new(10.0, 23.0)));
+
+        // Перенос повёрнутого слоя сдвигает границы и центр без смены размера.
+        layer.translate(-5.0, 5.0);
+        assert_eq!(layer.center(), Vec2::new(5.0, 25.0));
+        assert_eq!(layer.bounds, Rect::new(3.0, 24.0, 7.0, 26.0));
+        assert!(layer.contains_point(Vec2::new(5.0, 26.5)));
+        assert_eq!(layer.rotation_degrees(), 90.0);
+
+        // Отображение угла нормализуется в 0…360 без ограничения внутреннего.
+        layer.rotation = -std::f32::consts::FRAC_PI_2;
+        assert_eq!(layer.rotation_degrees(), 270.0);
+        layer.rotation = 5.0 * std::f32::consts::PI * 0.5;
+        assert!((layer.rotation_degrees() - 90.0).abs() < 1e-3);
     }
 
     #[test]

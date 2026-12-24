@@ -15,6 +15,7 @@ type RastersTabProps = {
   onDelete: (index: number) => void;
   onLayerVisibilityChange: (index: number, visible: boolean) => void;
   onEditModeChange: (kind: RasterEditKind, index: number, enabled: boolean) => void;
+  onMoveOrder: (index: number, up: boolean) => void;
 };
 
 export default function RastersTab({
@@ -31,6 +32,7 @@ export default function RastersTab({
   onDelete,
   onLayerVisibilityChange,
   onEditModeChange,
+  onMoveOrder,
 }: RastersTabProps) {
   return (
     <section className="rasters">
@@ -73,6 +75,7 @@ export default function RastersTab({
                 key={layer.index}
                 layer={layer}
                 rowNumber={position + 1}
+                layerCount={layers.length}
                 selected={layer.index === selected}
                 disabled={busy}
                 activeKind={activeKind}
@@ -80,6 +83,7 @@ export default function RastersTab({
                 onSelect={onSelect}
                 onVisibilityChange={onLayerVisibilityChange}
                 onEditModeChange={onEditModeChange}
+                onMoveOrder={onMoveOrder}
               />
             );
           })}
@@ -99,9 +103,10 @@ export default function RastersTab({
       </div>
       {actionMessage && <p className="action-message">{actionMessage}</p>}
       <p className="hint">
-        Нажатие на строку слоя раскрывает карточку. Включайте «Перемещение» или «Поворот» и тяните
-        растр левой кнопкой мыши за его картинку в окне сцены; Esc выключает режим. Горячие клавиши
-        окна сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
+        Нажатие на строку слоя раскрывает карточку. Кнопки «↑» и «↓» внутри карточки меняют порядок
+        наложения растра на сцене и в списке. Включайте «Перемещение» или «Поворот» и тяните растр
+        левой кнопкой мыши за его картинку в окне сцены; Esc выключает режим. Горячие клавиши окна
+        сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
       </p>
     </section>
   );

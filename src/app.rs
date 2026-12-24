@@ -16,7 +16,9 @@ use crate::panel::{PanelError, PanelReply, RasterEditModeDto, SceneSnapshot};
 use crate::raster::{self, DecodedImage};
 use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
 use crate::renderer::{RenderError, Renderer};
-use crate::scene::{GRID_VIEW_CELLS, RasterLayer, Rect, SceneDocument, SURFACE_Z};
+use crate::scene::{
+    GRID_VIEW_CELLS, RasterLayer, Rect, SceneDocument, SURFACE_Z, raster_swap_pair,
+};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -738,6 +740,36 @@ impl App {
         was_dragging
     }
 
+    /// Переставляет слой документа `index` на одну позицию выше (`up = true`)
+    /// или ниже на сцене с синхронной перестановкой GPU-элемента. Выбор и
+    /// цель активного режима редактирования остаются на том же слое; флаги
+    /// видимости и параметры слоёв не меняются. Неверный индекс — ошибка;
+    /// слой уже на краю порядка наложения — текущий снимок без изменений.
+    fn move_layer(&mut self, index: usize, up: bool) -> PanelReply {
+        let len = self.scene.raster_layers.len();
+        if index >= len {
+            return Err(PanelError::InvalidLayerIndex { index });
+        }
+        let Some((a, b)) = raster_swap_pair(index, len, up) else {
+            return Ok(self.snapshot());
+        };
+        self.rollback_active_raster_drag();
+        debug_assert!(self.scene.move_raster_layer(index, up));
+        if let Some(renderer) = &mut self.renderer {
+            debug_assert!(renderer.move_raster(index, up), "GPU-слои синхронны документу");
+        }
+        self.selected_layer = match self.selected_layer {
+            Some(selected) if selected == a => Some(b),
+            Some(selected) if selected == b => Some(a),
+            selected => selected,
+        };
+        if let Some(edit) = &mut self.raster_edit {
+            edit.adjust_after_swap(a, b);
+        }
+        self.sync_selection();
+        Ok(self.snapshot())
+    }
+
     /// Выполняет команду панели с ответом через канал (см. `EngineCommand`).
     /// Успешный ответ сопровождается `request_redraw()` и событием со снимком
     /// состояния; ошибка уходит только в ответ вызвавшему.
@@ -779,6 +811,10 @@ impl App {
             }
             EngineCommand::SetRasterEditMode { kind, index, reply } => {
                 let result = self.set_raster_edit_mode(kind, index);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::MoveRasterLayer { index, up, reply } => {
+                let result = self.move_layer(index, up);
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::RequestSnapshot { reply } => {
@@ -1792,6 +1828,200 @@ mod tests {
             .expect("удаление целевого слоя успешно");
         assert_eq!(snapshot.edit_mode, None);
         assert_eq!(snapshot.layers.len(), 1);
+    }
+
+    fn layer_names_in_draw_order(app: &App) -> Vec<&str> {
+        app.scene.raster_layers.iter().map(|l| l.name.as_str()).collect()
+    }
+
+    #[test]
+    fn move_layer_command_reorders_draw_order_and_panel_top_first() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["низ", "середина", "верх"]);
+
+        // Поднимаем «низ» (индекс документа 0) на одну позицию выше.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 0,
+            up: true,
+            reply,
+        })
+        .expect("перестановка вверх успешна");
+        // Порядок отрисовки — снизу вверх по raster_layers (индекс 0 рисуется первым).
+        assert_eq!(layer_names_in_draw_order(&app), ["середина", "низ", "верх"]);
+        // В панели первой строкой — верхний на сцене («верх»), последней — нижний.
+        let panel_names: Vec<&str> = snapshot.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(panel_names, ["верх", "низ", "середина"]);
+        assert_eq!(
+            snapshot.layers.iter().map(|l| l.index).collect::<Vec<_>>(),
+            [2, 1, 0],
+            "index в DTO остаётся индексом документа/GPU"
+        );
+        for (position, dto) in snapshot.layers.iter().enumerate() {
+            assert_eq!(dto.index, app.scene.raster_layers.len() - 1 - position);
+            assert_eq!(dto.name, app.scene.raster_layers[dto.index].name);
+        }
+
+        // Опускаем слой 1 («низ») обратно вниз.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 1,
+            up: false,
+            reply,
+        })
+        .expect("перестановка вниз успешна");
+        assert_eq!(layer_names_in_draw_order(&app), ["низ", "середина", "верх"]);
+        let panel_names: Vec<&str> = snapshot.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(panel_names, ["верх", "середина", "низ"]);
+    }
+
+    #[test]
+    fn move_layer_keeps_selection_edit_target_and_visibility_on_same_layer() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б", "в", "г"]);
+        app.scene.raster_layers[1].visible = false;
+        app.scene.raster_layers[1].set_opacity(0.4);
+        app.scene.show_rasters = true;
+
+        // Режим редактирования на «в» (индекс 2), выбор отдельно на «г» (индекс 3).
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Move,
+            index: Some(2),
+            reply,
+        })
+        .unwrap();
+        run_panel(&mut app, |reply| EngineCommand::SelectRaster {
+            index: Some(3),
+            reply,
+        })
+        .unwrap();
+
+        // Перестановка скрытого слоя «б» (1) вверх меняет местами «б» и «в».
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 1,
+            up: true,
+            reply,
+        })
+        .expect("перестановка успешна");
+        assert_eq!(layer_names_in_draw_order(&app), ["а", "в", "б", "г"]);
+        // Выбор остался на слое «г» (его индекс не менялся).
+        assert_eq!(snapshot.selected, Some(3));
+        assert_eq!(app.scene.raster_layers[3].name, "г");
+        // Цель режима редактирования следует за слоем «в» на индекс 1.
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 1 })
+        );
+        // Индивидуальная видимость и прозрачность переехали вместе со слоем «б».
+        let hidden_dto = snapshot.layers.iter().find(|l| l.name == "б").unwrap();
+        assert!(!hidden_dto.visible);
+        assert_eq!(hidden_dto.index, 2);
+        assert!((hidden_dto.opacity - 0.4).abs() < 1e-6);
+        assert!(!app.scene.raster_layers[2].visible);
+        assert!(snapshot.show_rasters);
+        // Рамка выделения указывает на выбранный индекс 3.
+        assert_eq!(app.selection_state.map(|state| state.0), Some(3));
+
+        // Перестановка выбранного слоя «г» (3) вниз обменивает его с «б» (2).
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 3,
+            up: false,
+            reply,
+        })
+        .expect("перестановка выбранного вниз успешна");
+        assert_eq!(layer_names_in_draw_order(&app), ["а", "в", "г", "б"]);
+        assert_eq!(snapshot.selected, Some(2), "выбор остался на том же слое «г»");
+        assert_eq!(app.scene.raster_layers[2].name, "г");
+        assert_eq!(app.selection_state.map(|state| state.0), Some(2));
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 1 }),
+            "цель режима на индексе 1 перестановкой 2↔3 не затронута"
+        );
+    }
+
+    #[test]
+    fn move_layer_boundaries_and_invalid_index_keep_document_unchanged() {
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let mut app = App::with_event_sink(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+        add_test_layers(&mut app, &["низ", "верх"]);
+        app.selected_layer = Some(1);
+        app.selection_state = Some((
+            1,
+            app.scene.raster_layers[1].bounds,
+            app.scene.raster_layers[1].rotation,
+        ));
+
+        // «↑» на верхнем на сцене слое (первая строка панели): игнор с текущим снимком.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 1,
+            up: true,
+            reply,
+        })
+        .expect("граница списка — не ошибка");
+        assert_eq!(layer_names_in_draw_order(&app), ["низ", "верх"]);
+        assert_eq!(snapshot.selected, Some(1));
+
+        // «↓» на нижнем на сцене слое (последняя строка панели): тоже игнор.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 0,
+            up: false,
+            reply,
+        })
+        .expect("нижняя граница — не ошибка");
+        assert_eq!(layer_names_in_draw_order(&app), ["низ", "верх"]);
+        assert_eq!(snapshot.selected, Some(1));
+
+        // Индекс вне списка — ошибка без изменения документа и выбора.
+        let error = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 9,
+            up: true,
+            reply,
+        })
+        .expect_err("индекс вне списка отклонён");
+        assert_eq!(error, PanelError::InvalidLayerIndex { index: 9 });
+        assert_eq!(layer_names_in_draw_order(&app), ["низ", "верх"]);
+        assert_eq!(app.selected_layer, Some(1));
+
+        // На границах команды проходят как успешные снимки, ошибка события не шлёт.
+        let events = events.lock().expect("блокировка событий");
+        assert_eq!(events.len(), 2, "только две Ok-команды шлют SceneChanged");
+    }
+
+    #[test]
+    fn move_layer_rolls_back_unfinished_rotation_gesture_before_reorder() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        app.scene.raster_layers[0].rotation = 10f32.to_radians();
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Rotate,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+
+        let layer = app.scene.raster_layers[0].clone();
+        let start = DragStart { point: layer.center(), cursor_y: 500.0, viewport_height: 720.0 };
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, start));
+        assert!(app.update_raster_drag(None, 100.0));
+        assert!(app.raster_edit.as_ref().unwrap().is_dragging());
+        assert!((app.scene.raster_layers[0].rotation.to_degrees() - 10.0).abs() > 1.0);
+
+        // Перестановка откатывает незавершённый жест и ведёт режим за слоем.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 0,
+            up: true,
+            reply,
+        })
+        .expect("перестановка во время жеста успешна");
+        assert_eq!(layer_names_in_draw_order(&app), ["б", "а"]);
+        assert!((app.scene.raster_layers[1].rotation.to_degrees() - 10.0).abs() < 1e-3);
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Rotate, layer: 1 })
+        );
+        assert!(!app.raster_edit.as_ref().unwrap().is_dragging());
     }
 
     #[test]

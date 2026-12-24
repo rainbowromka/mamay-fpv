@@ -10,7 +10,7 @@ use crate::mesh::{
     LineVertex, RasterVertex, RASTER_INDICES, Vertex, axes_lines, marker_lines, raster_quad_vertices,
 };
 use crate::raster::DecodedImage;
-use crate::scene::{MAX_GRID_VERTICES, SURFACE_Z, SceneDocument};
+use crate::scene::{MAX_GRID_VERTICES, SURFACE_Z, SceneDocument, raster_swap_pair};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -549,6 +549,19 @@ impl Renderer {
         } else {
             false
         }
+    }
+
+    /// Переставляет GPU-растр `index` в том же порядке, что и слой документа
+    /// (`up = true` — выше на сцене, рисуется позже): обмениваются местами
+    /// готовые `GpuRaster` (текстуры, bind-группы и буферы) без перечтения
+    /// файла и без пересоздания GPU-ресурсов. `false`, если перестановка
+    /// невозможна.
+    pub fn move_raster(&mut self, index: usize, up: bool) -> bool {
+        let Some((a, b)) = raster_swap_pair(index, self.rasters.len(), up) else {
+            return false;
+        };
+        self.rasters.swap(a, b);
+        true
     }
 
     /// Число загруженных растровых слоев (совпадает с документом сцены).

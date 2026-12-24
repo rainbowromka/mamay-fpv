@@ -20,6 +20,8 @@ type RasterCardProps = {
   layer: RasterLayerDto;
   /** Порядковый номер строки в списке панели (с 1), не индекс документа. */
   rowNumber: number;
+  /** Число строк в списке панели: первая строка — верхний слой на сцене. */
+  layerCount: number;
   selected: boolean;
   disabled: boolean;
   /** Какой инструмент сейчас активен именно на этом слое (по снимку движка). */
@@ -28,11 +30,13 @@ type RasterCardProps = {
   onSelect: (layer: RasterLayerDto) => void;
   onVisibilityChange: (index: number, visible: boolean) => void;
   onEditModeChange: (kind: RasterEditKind, index: number, enabled: boolean) => void;
+  onMoveOrder: (index: number, up: boolean) => void;
 };
 
 export default function RasterCard({
   layer,
   rowNumber,
+  layerCount,
   selected,
   disabled,
   activeKind,
@@ -40,6 +44,7 @@ export default function RasterCard({
   onSelect,
   onVisibilityChange,
   onEditModeChange,
+  onMoveOrder,
 }: RasterCardProps) {
   const [expanded, setExpanded] = useState(false);
   const centerX = (layer.bounds.min_x + layer.bounds.max_x) * 0.5;
@@ -124,6 +129,29 @@ export default function RasterCard({
               onClick={() => onEditModeChange("rotate", layer.index, activeKind !== "rotate")}
             >
               Поворот
+            </button>
+          </div>
+          <div className="raster-card-order">
+            <span className="layer-meta">Порядок на сцене:</span>
+            <button
+              type="button"
+              className="button"
+              title="Поднять растр выше на сцене и вверх по списку панели"
+              aria-label={`Поднять растр «${layer.name}» выше`}
+              disabled={disabled || rowNumber === 1}
+              onClick={() => onMoveOrder(layer.index, true)}
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              className="button"
+              title="Опустить растр ниже на сцене и вниз по списку панели"
+              aria-label={`Опустить растр «${layer.name}» ниже`}
+              disabled={disabled || rowNumber === layerCount}
+              onClick={() => onMoveOrder(layer.index, false)}
+            >
+              ↓
             </button>
           </div>
           <p className="hint">{hint}</p>

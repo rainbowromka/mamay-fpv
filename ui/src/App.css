@@ -315,6 +315,17 @@ body {
   margin-top: 8px;
 }
 
+.raster-card-order {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.raster-card-order .layer-meta {
+  margin-right: 4px;
+}
+
 .rasters-header {
   margin-top: 14px;
 }

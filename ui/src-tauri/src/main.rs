@@ -258,6 +258,22 @@ async fn set_raster_edit_mode(
     .await
 }
 
+/// Переставляет растровый слой документа `index` выше (`up = true`) или ниже
+/// (`up = false`) в порядке наложения на сцене и в списке панели.
+#[tauri::command]
+async fn move_raster_layer(
+    state: State<'_, EngineState>,
+    index: usize,
+    up: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::MoveRasterLayer {
+        index,
+        up,
+        reply,
+    })
+    .await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -307,7 +323,8 @@ fn main() {
             set_grid_visible,
             set_rasters_visible,
             set_raster_visible,
-            set_raster_edit_mode
+            set_raster_edit_mode,
+            move_raster_layer
         ])
         .setup(|app| {
             let handle = app.handle().clone();

@@ -231,6 +231,22 @@ fn fit_rect_within(width: u32, height: u32, max_side: f32) -> (f32, f32) {
     ((width * scale) as f32, (height * scale) as f32)
 }
 
+/// Пара соседних индексов `(нижний, верхний)` для перестановки слоя `index`
+/// в списке `raster_layers` (где меньший индекс рисуется раньше/ниже, а
+/// больший — позже/поверх). `up = true` поднимает слой на сцене и вверх в
+/// списке панели (индекс документа растёт), `up = false` — опускает.
+/// `None`: индекс вне списка или слой уже на краю порядка наложения.
+pub fn raster_swap_pair(index: usize, len: usize, up: bool) -> Option<(usize, usize)> {
+    if index >= len {
+        return None;
+    }
+    if up {
+        (index + 1 < len).then_some((index, index + 1))
+    } else {
+        index.checked_sub(1).map(|lower| (lower, index))
+    }
+}
+
 /// Документ сцены: границы карты, исходное плоское содержимое и слои.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneDocument {
@@ -283,6 +299,17 @@ impl SceneDocument {
             return false;
         };
         layer.visible = visible;
+        true
+    }
+
+    /// Переставляет слой `index` на одну позицию выше (`up = true`) или ниже
+    /// на сцене вместе с его параметрами и флагами видимости. Возвращает
+    /// `false` (и не меняет документ), если перестановка невозможна.
+    pub fn move_raster_layer(&mut self, index: usize, up: bool) -> bool {
+        let Some((a, b)) = raster_swap_pair(index, self.raster_layers.len(), up) else {
+            return false;
+        };
+        self.raster_layers.swap(a, b);
         true
     }
 
@@ -715,6 +742,47 @@ mod tests {
         assert_eq!(scene.raster_layers[0].name, "второй");
         assert_eq!(scene.remove_raster_layer(5), None);
         assert_eq!(scene.raster_layers.len(), 1);
+    }
+
+    #[test]
+    fn raster_move_reorders_layers_and_respects_boundaries() {
+        assert_eq!(raster_swap_pair(0, 3, true), Some((0, 1)));
+        assert_eq!(raster_swap_pair(1, 3, true), Some((1, 2)));
+        assert_eq!(raster_swap_pair(2, 3, true), None);
+        assert_eq!(raster_swap_pair(0, 3, false), None);
+        assert_eq!(raster_swap_pair(2, 3, false), Some((1, 2)));
+        assert_eq!(raster_swap_pair(5, 3, true), None);
+        assert_eq!(raster_swap_pair(0, 1, true), None);
+        assert_eq!(raster_swap_pair(0, 0, false), None);
+
+        let mut scene = SceneDocument::new();
+        for (i, name) in ["низ", "середина", "верх"].into_iter().enumerate() {
+            let mut layer = RasterLayer::new(
+                name.to_owned(),
+                Path::new("r.png").to_path_buf(),
+                100,
+                100,
+            );
+            layer.visible = i != 1;
+            scene.add_raster_layer(layer);
+        }
+
+        assert!(scene.move_raster_layer(0, true));
+        let names: Vec<&str> = scene.raster_layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["середина", "низ", "верх"]);
+        // Слой с неизменным флагом видимости переехал вместе со своим индексом.
+        assert!(!scene.raster_layers[0].visible, "середина осталась скрытой");
+        assert!(scene.raster_layers[1].visible, "низ остался видимым");
+
+        // Верхний на сцене (последний в raster_layers) выше не поднять.
+        assert!(!scene.move_raster_layer(2, true));
+        // Неверный индекс не меняет документ.
+        assert!(!scene.move_raster_layer(7, false));
+
+        assert!(scene.move_raster_layer(2, false));
+        let names: Vec<&str> = scene.raster_layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["середина", "верх", "низ"]);
+        assert!(!scene.move_raster_layer(0, false), "нижний ниже не опустить");
     }
 
     #[test]

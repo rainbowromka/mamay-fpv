@@ -176,6 +176,17 @@ impl RasterEditState {
         }
         true
     }
+
+    /// Учитывает обмен местами слоёв `a` и `b` в документе: цель режима
+    /// остаётся на том же самом слое с его новым индексом. Незавершённый жест
+    /// вызывающий откатывает до перестановки.
+    pub fn adjust_after_swap(&mut self, a: usize, b: usize) {
+        if self.layer == a {
+            self.layer = b;
+        } else if self.layer == b {
+            self.layer = a;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -351,5 +362,20 @@ mod tests {
         assert!(edit.begin_drag(&layer, press(Vec2::ZERO, 100.0)));
         assert!(edit.adjust_after_removal(0));
         assert!(!edit.is_dragging());
+    }
+
+    #[test]
+    fn swap_follows_target_layer_without_touching_others() {
+        let mut edit = RasterEditState::new(RasterEditKind::Rotate, 2);
+        // Целевой слой меняется местами с соседом — цель идёт за ним.
+        edit.adjust_after_swap(1, 2);
+        assert_eq!(edit.layer, 1);
+        // Перестановка двух других слоёв цель не сдвигает.
+        edit.adjust_after_swap(0, 2);
+        assert_eq!(edit.layer, 1);
+        // Соседняя перестановка через другую пару снова переносит цель.
+        edit.adjust_after_swap(0, 1);
+        assert_eq!(edit.layer, 0);
+        assert_eq!(edit.kind, RasterEditKind::Rotate);
     }
 }

@@ -230,6 +230,9 @@ export default function App() {
               null
             )
           }
+          onMoveOrder={(index, up) =>
+            runCommand(() => invoke("move_raster_layer", { index, up }), null)
+          }
         />
       )}
 

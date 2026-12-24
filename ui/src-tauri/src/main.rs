@@ -206,6 +206,18 @@ async fn delete_raster(state: State<'_, EngineState>, index: usize) -> Result<Va
     send_panel_command(state, |reply| EngineCommand::DeleteRaster { index, reply }).await
 }
 
+/// Включает или выключает отображение поверхности сцены.
+#[tauri::command]
+async fn set_surface_visible(state: State<'_, EngineState>, visible: bool) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetSurfaceVisible { visible, reply }).await
+}
+
+/// Включает или выключает отображение координатной сетки.
+#[tauri::command]
+async fn set_grid_visible(state: State<'_, EngineState>, visible: bool) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetGridVisible { visible, reply }).await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -250,7 +262,9 @@ fn main() {
             new_scene,
             import_raster,
             select_raster,
-            delete_raster
+            delete_raster,
+            set_surface_visible,
+            set_grid_visible
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -410,6 +424,8 @@ mod tests {
                 },
             }],
             selected: Some(0),
+            show_surface: true,
+            show_grid: true,
         }
     }
 
@@ -417,6 +433,8 @@ mod tests {
     fn scene_event_payload_serializes_snapshot_for_react() {
         let value = scene_event_payload(&test_snapshot());
         assert_eq!(value["selected"], json!(0));
+        assert_eq!(value["show_surface"], json!(true));
+        assert_eq!(value["show_grid"], json!(true));
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], json!(0));
         assert_eq!(layer["name"], json!("орто"));

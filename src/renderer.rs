@@ -10,7 +10,7 @@ use crate::mesh::{
     LineVertex, RasterVertex, RASTER_INDICES, Vertex, axes_lines, marker_lines, raster_quad_vertices,
 };
 use crate::raster::DecodedImage;
-use crate::scene::{MAX_GRID_VERTICES, RASTER_Z, Rect, SceneDocument};
+use crate::scene::{MAX_GRID_VERTICES, SURFACE_Z, Rect, SceneDocument};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -128,6 +128,8 @@ pub struct Renderer {
     surface_vertex_buffer: wgpu::Buffer,
     surface_index_buffer: wgpu::Buffer,
     surface_index_count: u32,
+    surface_visible: bool,
+    grid_visible: bool,
     line_vertex_buffer: wgpu::Buffer,
     line_vertex_count: u32,
     marker_buffer: wgpu::Buffer,
@@ -339,6 +341,8 @@ impl Renderer {
             surface_vertex_buffer,
             surface_index_buffer,
             surface_index_count: SceneDocument::SURFACE_INDICES.len() as u32,
+            surface_visible: scene.show_surface,
+            grid_visible: scene.show_grid,
             line_vertex_buffer,
             line_vertex_count: 0,
             marker_buffer,
@@ -396,6 +400,16 @@ impl Renderer {
         } else {
             (self.config.width, self.config.height)
         }
+    }
+
+    /// Включает/выключает отрисовку поверхности без удаления её ресурсов.
+    pub fn set_surface_visible(&mut self, visible: bool) {
+        self.surface_visible = visible;
+    }
+
+    /// Включает/выключает отрисовку сетки (линий) без перестроения буферов.
+    pub fn set_grid_visible(&mut self, visible: bool) {
+        self.grid_visible = visible;
     }
 
     /// Обновляет статические линии сцены (сетку и оси); вызывается при смене
@@ -492,7 +506,7 @@ impl Renderer {
             ],
         });
 
-        let vertices = raster_quad_vertices(bounds, RASTER_Z, opacity);
+        let vertices = raster_quad_vertices(bounds, SURFACE_Z, opacity);
         let vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("raster-vertex-buffer"),
             size: std::mem::size_of_val(&vertices) as u64,
@@ -570,14 +584,17 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(0, self.surface_vertex_buffer.slice(..));
-            pass.set_index_buffer(self.surface_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.surface_index_count, 0, 0..1);
+            if self.surface_visible {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, self.surface_vertex_buffer.slice(..));
+                pass.set_index_buffer(self.surface_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.surface_index_count, 0, 0..1);
+            }
 
-            // Растровые слои поверх поверхности, под сеткой: глубина не
-            // пишется (наложение полупрозрачных слоёв по порядку списка).
+            // Все объекты на Z = 0, поэтому наложение задаётся порядком
+            // отрисовки (поверхность → растры → линии), а тест глубины у
+            // растров и линий отключён: ряби на общей высоте не возникает.
             if !self.rasters.is_empty() {
                 pass.set_pipeline(&self.raster_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
@@ -593,8 +610,11 @@ impl Renderer {
             }
 
             pass.set_pipeline(&self.line_pipeline);
-            pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
-            pass.draw(0..self.line_vertex_count, 0..1);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            if self.grid_visible {
+                pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
+                pass.draw(0..self.line_vertex_count, 0..1);
+            }
             if self.selection_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.selection_buffer.slice(..));
                 pass.draw(0..self.selection_vertex_count, 0..1);
@@ -805,12 +825,13 @@ fn create_raster_pipeline(
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
-        // Глубина не пишется: слои накладываются друг на друга в порядке
-        // списка, а сетка (выше по Z, LessEqual) рисуется поверх растров.
+        // Глубина не пишется и не проверяется: растры лежат на Z = 0 вместе с
+        // поверхностью и накладываются на неё и друг на друга по порядку
+        // отрисовки, а линии (рисуются после) ложатся поверх растров.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -873,12 +894,12 @@ fn create_line_pipeline(
             cull_mode: None,
             ..Default::default()
         },
-        // Линии приподняты над поверхностью (см. `scene::line_lift`), поэтому
-        // глубину можно не записывать: маркер и будущие линии не заслоняются.
+        // Линии лежат на Z = 0 вместе с поверхностью и растрами: рисуются
+        // последними с отключённым тестом глубины и рисуются поверх них.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
             depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -907,6 +928,14 @@ mod tests {
         assert_eq!(surface_size(1280, 720), Some((1280, 720)));
         assert_eq!(surface_size(3840, 2160), Some((3840, 2160)));
         assert_eq!(surface_size(1, 1), Some((1, 1)));
+    }
+
+    #[test]
+    fn raster_quad_vertices_lie_on_surface_plane_z0() {
+        let bounds = Rect::new(-10.0, -20.0, 30.0, 40.0);
+        for vertex in raster_quad_vertices(bounds, SURFACE_Z, 1.0) {
+            assert_eq!(vertex.position[2], 0.0);
+        }
     }
 
     #[test]

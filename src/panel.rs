@@ -49,9 +49,11 @@ pub struct RasterLayerDto {
     pub bounds: RectDto,
 }
 
-/// Снимок состояния сцены для панели: список растровых слоёв и выбранный.
+/// Снимок состояния сцены для панели: флаги видимости, слои и выбранный.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SceneSnapshot {
+    pub show_surface: bool,
+    pub show_grid: bool,
     pub layers: Vec<RasterLayerDto>,
     pub selected: Option<usize>,
 }
@@ -71,7 +73,12 @@ impl SceneSnapshot {
                 bounds: layer.bounds.into(),
             })
             .collect();
-        Self { layers, selected }
+        Self {
+            show_surface: scene.show_surface,
+            show_grid: scene.show_grid,
+            layers,
+            selected,
+        }
     }
 }
 
@@ -141,6 +148,8 @@ mod tests {
         scene.add_raster_layer(second);
 
         let snapshot = SceneSnapshot::from_document(&scene, Some(1));
+        assert!(snapshot.show_surface);
+        assert!(snapshot.show_grid);
         assert_eq!(snapshot.layers.len(), 2);
         assert_eq!(snapshot.layers[0].index, 0);
         assert_eq!(snapshot.layers[0].name, "орто");
@@ -174,6 +183,8 @@ mod tests {
         let value = serde_json::to_value(SceneSnapshot::from_document(&scene, Some(0)))
             .expect("снимок сериализуется");
         assert_eq!(value["selected"], serde_json::json!(0));
+        assert_eq!(value["show_surface"], serde_json::json!(true));
+        assert_eq!(value["show_grid"], serde_json::json!(true));
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], serde_json::json!(0));
         assert_eq!(layer["name"], serde_json::json!("а"));
@@ -181,6 +192,19 @@ mod tests {
         assert_eq!(layer["opacity"], serde_json::json!(1.0));
         assert!(layer["bounds"]["min_x"].is_number());
         assert!(layer["bounds"]["max_y"].is_number());
+    }
+
+    #[test]
+    fn snapshot_reflects_surface_and_grid_visibility_flags() {
+        let mut scene = SceneDocument::new();
+        scene.show_surface = false;
+        scene.show_grid = false;
+        let snapshot = SceneSnapshot::from_document(&scene, None);
+        assert!(!snapshot.show_surface);
+        assert!(!snapshot.show_grid);
+        let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
+        assert_eq!(value["show_surface"], serde_json::json!(false));
+        assert_eq!(value["show_grid"], serde_json::json!(false));
     }
 
     #[test]

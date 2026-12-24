@@ -41,6 +41,10 @@ pub enum EngineCommand {
     SelectRaster { index: Option<usize>, reply: ReplySender },
     /// Удалить растровый слой по индексу из документа и GPU.
     DeleteRaster { index: usize, reply: ReplySender },
+    /// Включить или выключить отображение поверхности сцены.
+    SetSurfaceVisible { visible: bool, reply: ReplySender },
+    /// Включить или выключить отображение координатной сетки.
+    SetGridVisible { visible: bool, reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },

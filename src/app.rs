@@ -15,9 +15,7 @@ use crate::mesh::{axes_lines, selection_outline};
 use crate::panel::{PanelError, PanelReply, SceneSnapshot};
 use crate::raster::{self, DecodedImage};
 use crate::renderer::{RenderError, Renderer};
-use crate::scene::{
-    GRID_VIEW_CELLS, RASTER_Z, RasterLayer, Rect, SceneDocument, SURFACE_Z, line_lift,
-};
+use crate::scene::{GRID_VIEW_CELLS, RasterLayer, Rect, SceneDocument, SURFACE_Z};
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -234,7 +232,7 @@ pub struct App {
     /// Шаг сетки, загруженный в GPU-буфер; `None` — до первой синхронизации.
     grid_step: Option<f32>,
     /// Положение камеры в XY на момент последней постройки сетки:
-    /// окно видимости, затухание и подъём зависят от дистанции до камеры.
+    /// окно видимости и затухание зависят от дистанции до камеры.
     grid_anchor: Option<glam::Vec2>,
     /// Выбранный растровый слой (индекс в `scene.raster_layers`).
     selected_layer: Option<usize>,
@@ -325,6 +323,9 @@ impl App {
             }
         };
 
+        let mut renderer = renderer;
+        renderer.set_surface_visible(self.scene.show_surface);
+        renderer.set_grid_visible(self.scene.show_grid);
         window.request_redraw();
         self.is_focused = window.has_focus();
         self.last_frame = Some(Instant::now());
@@ -386,7 +387,7 @@ impl App {
             window
         };
         let mut lines = self.scene.grid_lines(step, region, camera.position);
-        lines.extend_from_slice(&axes_lines(line_lift(step)));
+        lines.extend_from_slice(&axes_lines(SURFACE_Z));
         renderer.set_lines(&lines);
         self.grid_step = Some(step);
         self.grid_anchor = Some(anchor);
@@ -528,6 +529,20 @@ impl App {
                 let result = self.delete_layer(index).map(|()| self.snapshot());
                 self.finish_panel_command(reply, result);
             }
+            EngineCommand::SetSurfaceVisible { visible, reply } => {
+                self.scene.show_surface = visible;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_surface_visible(visible);
+                }
+                self.finish_panel_command(reply, Ok(self.snapshot()));
+            }
+            EngineCommand::SetGridVisible { visible, reply } => {
+                self.scene.show_grid = visible;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_grid_visible(visible);
+                }
+                self.finish_panel_command(reply, Ok(self.snapshot()));
+            }
             EngineCommand::RequestSnapshot { reply } => {
                 let result = Ok(self.snapshot());
                 self.finish_panel_command(reply, result);
@@ -607,7 +622,7 @@ impl App {
             return;
         }
         self.selection_bounds = current;
-        let outline = current.map(|(_, bounds)| selection_outline(bounds, RASTER_Z * 2.0));
+        let outline = current.map(|(_, bounds)| selection_outline(bounds, SURFACE_Z));
         if let Some(renderer) = &mut self.renderer {
             renderer.set_selection(outline);
         }
@@ -1200,6 +1215,57 @@ mod tests {
         };
         assert_eq!(snapshot.selected, Some(0));
         assert_eq!(snapshot.layers.len(), 1);
+    }
+
+    #[test]
+    fn panel_visibility_commands_update_scene_and_return_snapshot() {
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let mut app = App::with_event_sink(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+        assert!(app.scene.show_surface && app.scene.show_grid);
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetSurfaceVisible {
+            visible: false,
+            reply,
+        })
+        .expect("команда видимости поверхности выполняется без окна");
+        assert!(!snapshot.show_surface);
+        assert!(snapshot.show_grid);
+        assert!(!app.scene.show_surface);
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetGridVisible {
+            visible: false,
+            reply,
+        })
+        .expect("команда видимости сетки выполняется без окна");
+        assert!(!snapshot.show_surface);
+        assert!(!snapshot.show_grid);
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetSurfaceVisible {
+            visible: true,
+            reply,
+        })
+        .expect("повторное включение возвращает true");
+        assert!(snapshot.show_surface);
+        assert!(app.scene.show_surface);
+        assert!(!app.scene.show_grid);
+
+        let events = events.lock().expect("блокировка событий");
+        assert_eq!(events.len(), 3, "каждое изменение видимости шлёт SceneChanged");
+        assert!(matches!(
+            &events[0],
+            EngineEvent::SceneChanged(s) if !s.show_surface && s.show_grid
+        ));
+        assert!(matches!(
+            &events[1],
+            EngineEvent::SceneChanged(s) if !s.show_surface && !s.show_grid
+        ));
+        assert!(matches!(
+            &events[2],
+            EngineEvent::SceneChanged(s) if s.show_surface && !s.show_grid
+        ));
     }
 
     #[test]

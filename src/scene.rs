@@ -12,13 +12,9 @@ use crate::mesh::{LineVertex, Vertex};
 /// по обеим осям (4 × 4 км). Центр сцены — начало координат.
 pub const SCENE_HALF_EXTENT: f32 = 2000.0;
 
-/// Высота исходной плоской поверхности (условный снег): Z = 0.
+/// Высота плоскости сцены: поверхность, сетка и растровые слои лежат на Z = 0.
+/// Порядок наложения обеспечивает рендерер, а не мировой подъём.
 pub const SURFACE_Z: f32 = 0.0;
-
-/// Высота растровых слоев над поверхностью: выше неё (глубина меньше —
-/// ближе к камере) и ниже любых приподнятых линий сетки (см. `line_lift`):
-/// сетка и рамки выбора рисуются поверх растров.
-pub const RASTER_Z: f32 = 0.01;
 
 /// Лестница допустимых шагов координатной сетки в метрах (1-2-5 × 10ⁿ).
 pub const GRID_STEP_LADDER: [f32; 11] = [
@@ -46,15 +42,6 @@ pub const GRID_VIEW_CELLS: f32 = 50.0;
 pub const GRID_FADE_START_CELLS: f32 = 25.0;
 /// Прозрачность линий на самой дальней видимой клетке.
 pub const GRID_MIN_ALPHA: f32 = 0.15;
-/// Доля дистанции до камеры, добавляемая к приподнятию линии: держит
-/// линию выше погрешности глубины на скользящих углах вблизи поверхности.
-pub const LIFT_DISTANCE_FRACTION: f32 = 0.002;
-
-/// Приподнятие линий над поверхностью как доля шага сетки: устраняет
-/// «борьбу глубин» с поверхностью на любой дистанции обзора.
-pub fn line_lift(step: f32) -> f32 {
-    step * 0.02
-}
 
 /// Прозрачность линии сетки на горизонтальном расстоянии `distance` от
 /// камеры: 1 вблизи, линейное падение до [`GRID_MIN_ALPHA`] на границе
@@ -174,6 +161,10 @@ fn fit_rect_within(width: u32, height: u32, max_side: f32) -> (f32, f32) {
 pub struct SceneDocument {
     /// Половина размера сцены по X и Y в метрах.
     pub half_extent: f32,
+    /// Показывать ли белую поверхность сцены.
+    pub show_surface: bool,
+    /// Показывать ли координатную сетку.
+    pub show_grid: bool,
     /// Растровые слои в порядке добавления: нижние — раньше в списке.
     pub raster_layers: Vec<RasterLayer>,
 }
@@ -188,7 +179,12 @@ impl SceneDocument {
     /// Новый документ с границами по умолчанию `-2000…2000` м по X и Y
     /// и без растровых слоёв.
     pub const fn new() -> Self {
-        Self { half_extent: SCENE_HALF_EXTENT, raster_layers: Vec::new() }
+        Self {
+            half_extent: SCENE_HALF_EXTENT,
+            show_surface: true,
+            show_grid: true,
+            raster_layers: Vec::new(),
+        }
     }
 
     /// Добавляет растровый слой; возвращает его индекс в списке.
@@ -255,9 +251,8 @@ impl SceneDocument {
     /// (пересекается с границами сцены): линии проводятся на кратных шагу
     /// координатах, попадающих в область, и обрезаются её краями.
     /// Основные линии (через каждые [`GRID_MAJOR_EVERY`] шагов) ярче мелких.
-    /// Каждая вершина приподнята над поверхностью не меньше [`line_lift`],
-    /// плюс доля дистанции до камеры против «борьбы глубин» на скользящих
-    /// углах, а прозрачность затухает с расстоянием (см. [`grid_fade_alpha`]):
+    /// Все вершины лежат в плоскости `Z = 0` (см. [`SURFACE_Z`]), а
+    /// прозрачность затухает с расстоянием (см. [`grid_fade_alpha`]):
     /// дальние клетки полупрозрачные.
     pub fn grid_lines(&self, step: f32, region: Rect, camera: Vec3) -> Vec<LineVertex> {
         debug_assert!(step >= 1.0, "шаг сетки меньше минимального шага буфера");
@@ -266,16 +261,14 @@ impl SceneDocument {
         if region.is_empty() {
             return Vec::new();
         }
-        let base_lift = line_lift(step);
         let mut vertices = Vec::new();
         let mut push_line = |start: Vec3, end: Vec3, color: Vec3| {
             for point in [start, end] {
                 let offset = point - camera;
                 let horizontal = Vec2::new(offset.x, offset.y).length();
-                let z = base_lift.max(offset.length() * LIFT_DISTANCE_FRACTION);
                 let alpha = grid_fade_alpha(horizontal, step);
                 vertices.push(LineVertex::new(
-                    Vec3::new(point.x, point.y, z),
+                    Vec3::new(point.x, point.y, SURFACE_Z),
                     color.extend(alpha),
                 ));
             }
@@ -391,7 +384,7 @@ mod tests {
             assert_eq!(grid.len(), lines_per_direction * 4);
             assert!(grid.len().is_multiple_of(2), "каждая линия должна состоять из двух вершин");
             for vertex in &grid {
-                assert!(vertex.position[2] >= line_lift(step));
+                assert_eq!(vertex.position[2], SURFACE_Z, "линия сетки отклонилась от Z = 0");
                 assert!(scene.contains_xy(Vec3::from_array(vertex.position)));
                 assert!((GRID_MIN_ALPHA..=1.0).contains(&vertex.color[3]));
                 // Одна из координат лежит на линии сетки (кратна шагу).
@@ -492,10 +485,10 @@ mod tests {
     }
 
     #[test]
-    fn grid_alpha_and_lift_grow_with_camera_distance() {
+    fn grid_alpha_fades_with_camera_distance_and_stays_at_z0() {
         let scene = SceneDocument::new();
-        // Камера над углом области: ближний угол непрозрачный и низко
-        // приподнят, дальний — полупрозрачный и выше над поверхностью.
+        // Камера над углом области: ближний угол непрозрачный, дальний —
+        // полупрозрачный; оба лежат строго на Z = 0 без подъёма.
         let camera = Vec3::new(0.0, 0.0, 100.0);
         let region = Rect::new(0.0, 0.0, 50.0, 50.0);
         let grid = scene.grid_lines(1.0, region, camera);
@@ -512,8 +505,16 @@ mod tests {
             (far.color[3] - GRID_MIN_ALPHA).abs() < 1e-6,
             "дальняя вершина непрозрачна: {far:?}"
         );
-        assert!(near.position[2] < far.position[2], "подъём не растёт с дистанцией");
-        assert!(near.position[2] >= line_lift(1.0));
+        assert_eq!(near.position[2], SURFACE_Z);
+        assert_eq!(far.position[2], SURFACE_Z);
+    }
+
+    #[test]
+    fn surface_and_grid_visibility_default_to_true() {
+        let scene = SceneDocument::new();
+        assert!(scene.show_surface);
+        assert!(scene.show_grid);
+        assert_eq!(SURFACE_Z, 0.0);
     }
 
     #[test]

@@ -218,6 +218,27 @@ async fn set_grid_visible(state: State<'_, EngineState>, visible: bool) -> Resul
     send_panel_command(state, |reply| EngineCommand::SetGridVisible { visible, reply }).await
 }
 
+/// Включает или выключает отображение всех растровых слоёв целиком.
+#[tauri::command]
+async fn set_rasters_visible(state: State<'_, EngineState>, visible: bool) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetRastersVisible { visible, reply }).await
+}
+
+/// Включает или выключает отображение одного растрового слоя по индексу.
+#[tauri::command]
+async fn set_raster_visible(
+    state: State<'_, EngineState>,
+    index: usize,
+    visible: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetRasterVisible {
+        index,
+        visible,
+        reply,
+    })
+    .await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -264,7 +285,9 @@ fn main() {
             select_raster,
             delete_raster,
             set_surface_visible,
-            set_grid_visible
+            set_grid_visible,
+            set_rasters_visible,
+            set_raster_visible
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -416,6 +439,7 @@ mod tests {
                 name: "орто".to_owned(),
                 path: "ortho.png".to_owned(),
                 opacity: 1.0,
+                visible: true,
                 bounds: mamay_fpv::panel::RectDto {
                     min_x: -500.0,
                     min_y: -250.0,
@@ -426,6 +450,7 @@ mod tests {
             selected: Some(0),
             show_surface: true,
             show_grid: true,
+            show_rasters: true,
         }
     }
 
@@ -435,11 +460,13 @@ mod tests {
         assert_eq!(value["selected"], json!(0));
         assert_eq!(value["show_surface"], json!(true));
         assert_eq!(value["show_grid"], json!(true));
+        assert_eq!(value["show_rasters"], json!(true));
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], json!(0));
         assert_eq!(layer["name"], json!("орто"));
         assert_eq!(layer["path"], json!("ortho.png"));
         assert_eq!(layer["opacity"], json!(1.0));
+        assert_eq!(layer["visible"], json!(true));
         assert_eq!(layer["bounds"]["min_x"], json!(-500.0));
         assert_eq!(layer["bounds"]["max_y"], json!(250.0));
     }

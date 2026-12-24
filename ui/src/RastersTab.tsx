@@ -1,34 +1,49 @@
+import RasterCard from "./RasterCard";
 import type { RasterLayerDto } from "./types";
 
-function layerSize(layer: RasterLayerDto): string {
-  const width = Math.round(layer.bounds.max_x - layer.bounds.min_x);
-  const height = Math.round(layer.bounds.max_y - layer.bounds.min_y);
-  return `${width} × ${height} м`;
-}
-
 type RastersTabProps = {
+  showRasters: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
   busy: boolean;
   engineReady: boolean;
   actionMessage: string | null;
+  onShowRastersChange: (visible: boolean) => void;
   onImport: () => void;
   onSelect: (layer: RasterLayerDto) => void;
   onDelete: (index: number) => void;
+  onLayerVisibilityChange: (index: number, visible: boolean) => void;
 };
 
 export default function RastersTab({
+  showRasters,
   layers,
   selected,
   busy,
   engineReady,
   actionMessage,
+  onShowRastersChange,
   onImport,
   onSelect,
   onDelete,
+  onLayerVisibilityChange,
 }: RastersTabProps) {
   return (
     <section className="rasters">
+      <label className="checkbox-row">
+        <input
+          type="checkbox"
+          checked={showRasters}
+          disabled={busy || !engineReady}
+          onChange={(event) => onShowRastersChange(event.target.checked)}
+        />
+        <span>Показывать растры</span>
+      </label>
+      <p className="hint">
+        Общая видимость всех растровых слоёв. Снятие галочки скрывает все растры сразу, но сохраняет
+        список и их индивидуальные галочки.
+      </p>
+
       <div className="rasters-header">
         <h2>Растровые слои</h2>
         <button
@@ -47,21 +62,14 @@ export default function RastersTab({
       ) : (
         <ul className="layer-list">
           {layers.map((layer) => (
-            <li key={layer.index}>
-              <button
-                className={layer.index === selected ? "layer layer-selected" : "layer"}
-                disabled={busy}
-                onClick={() => onSelect(layer)}
-              >
-                <span className="layer-name">
-                  {layer.index + 1}. {layer.name}
-                </span>
-                <span className="layer-meta">
-                  {layerSize(layer)} · непрозрачность {layer.opacity.toFixed(2)}
-                </span>
-                <span className="layer-path">{layer.path}</span>
-              </button>
-            </li>
+            <RasterCard
+              key={layer.index}
+              layer={layer}
+              selected={layer.index === selected}
+              disabled={busy}
+              onSelect={onSelect}
+              onVisibilityChange={onLayerVisibilityChange}
+            />
           ))}
         </ul>
       )}
@@ -79,7 +87,8 @@ export default function RastersTab({
       </div>
       {actionMessage && <p className="action-message">{actionMessage}</p>}
       <p className="hint">
-        Горячие клавиши окна сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
+        Нажатие на строку слоя раскрывает карточку. Горячие клавиши окна сцены: I — импорт,
+        PageUp/PageDown — выбор, Delete — удаление.
       </p>
     </section>
   );

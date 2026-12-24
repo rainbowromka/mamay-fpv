@@ -108,6 +108,9 @@ pub struct RasterLayer {
     pub bounds: Rect,
     /// Непрозрачность 0.0 (прозрачный) … 1.0 (непрозрачный).
     pub opacity: f32,
+    /// Видим ли этот слой сам по себе (общая галочка слоя растров в документе
+    /// может скрывать его независимо от этого флага).
+    pub visible: bool,
 }
 
 impl RasterLayer {
@@ -122,6 +125,7 @@ impl RasterLayer {
             path,
             bounds: Rect::new(-width * 0.5, -height * 0.5, width * 0.5, height * 0.5),
             opacity: 1.0,
+            visible: true,
         }
     }
 
@@ -165,6 +169,8 @@ pub struct SceneDocument {
     pub show_surface: bool,
     /// Показывать ли координатную сетку.
     pub show_grid: bool,
+    /// Показывать ли растровые слои целиком (общая видимость слоя растров).
+    pub show_rasters: bool,
     /// Растровые слои в порядке добавления: нижние — раньше в списке.
     pub raster_layers: Vec<RasterLayer>,
 }
@@ -183,6 +189,7 @@ impl SceneDocument {
             half_extent: SCENE_HALF_EXTENT,
             show_surface: true,
             show_grid: true,
+            show_rasters: true,
             raster_layers: Vec::new(),
         }
     }
@@ -196,6 +203,22 @@ impl SceneDocument {
     /// Удаляет слой по индексу; `None`, если индекс вне списка.
     pub fn remove_raster_layer(&mut self, index: usize) -> Option<RasterLayer> {
         (index < self.raster_layers.len()).then(|| self.raster_layers.remove(index))
+    }
+
+    /// Устанавливает индивидуальную видимость слоя по индексу; `false`,
+    /// если индекс вне списка (документ при этом не меняется).
+    pub fn set_raster_layer_visible(&mut self, index: usize, visible: bool) -> bool {
+        let Some(layer) = self.raster_layers.get_mut(index) else {
+            return false;
+        };
+        layer.visible = visible;
+        true
+    }
+
+    /// Рисуется ли слой с индексом сейчас: только когда включена и общая
+    /// видимость растров, и собственная видимость слоя. Флаги не меняются.
+    pub fn is_raster_layer_drawn(&self, index: usize) -> bool {
+        self.show_rasters && self.raster_layers.get(index).is_some_and(|layer| layer.visible)
     }
 
     /// Размер сцены по X и Y в метрах (4 × 4 км по умолчанию).
@@ -514,7 +537,41 @@ mod tests {
         let scene = SceneDocument::new();
         assert!(scene.show_surface);
         assert!(scene.show_grid);
+        assert!(scene.show_rasters);
         assert_eq!(SURFACE_Z, 0.0);
+    }
+
+    #[test]
+    fn raster_visibility_flags_are_independent_and_keep_layers() {
+        let mut scene = SceneDocument::new();
+        for name in ["а", "б"] {
+            scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                Path::new("a.png").to_path_buf(),
+                100,
+                100,
+            ));
+        }
+        assert!(scene.is_raster_layer_drawn(0));
+        assert!(scene.set_raster_layer_visible(0, false));
+        assert!(!scene.is_raster_layer_drawn(0));
+        assert!(scene.is_raster_layer_drawn(1));
+
+        // Общая видимость скрывает все, но индивидуальные флаги не трогает.
+        scene.show_rasters = false;
+        assert!(!scene.is_raster_layer_drawn(0));
+        assert!(!scene.is_raster_layer_drawn(1));
+        assert!(!scene.raster_layers[0].visible);
+        assert!(scene.raster_layers[1].visible);
+
+        scene.show_rasters = true;
+        assert!(!scene.is_raster_layer_drawn(0));
+        assert!(scene.is_raster_layer_drawn(1));
+        assert_eq!(scene.raster_layers.len(), 2);
+
+        // Неверный индекс отклоняется без изменения документа.
+        assert!(!scene.set_raster_layer_visible(5, false));
+        assert!(scene.raster_layers[1].visible);
     }
 
     #[test]
@@ -534,6 +591,7 @@ mod tests {
         assert_eq!(layer.name, "орто");
         assert_eq!(layer.path, Path::new("ortho.png"));
         assert_eq!(layer.opacity, 1.0);
+        assert!(layer.visible);
         // Ширина — исходная 1000 м, высота пропорциональна (500 м), центр в нуле.
         assert!((layer.bounds.max_x - layer.bounds.min_x - DEFAULT_RASTER_WIDTH).abs() < 1e-3);
         assert!(

@@ -45,6 +45,8 @@ pub struct RasterLayerDto {
     pub path: String,
     /// Непрозрачность 0.0 … 1.0.
     pub opacity: f32,
+    /// Индивидуальная видимость слоя (собственная галочка растра).
+    pub visible: bool,
     /// Границы слоя на карте в метрах.
     pub bounds: RectDto,
 }
@@ -54,6 +56,7 @@ pub struct RasterLayerDto {
 pub struct SceneSnapshot {
     pub show_surface: bool,
     pub show_grid: bool,
+    pub show_rasters: bool,
     pub layers: Vec<RasterLayerDto>,
     pub selected: Option<usize>,
 }
@@ -70,12 +73,14 @@ impl SceneSnapshot {
                 name: layer.name.clone(),
                 path: layer.path.display().to_string(),
                 opacity: layer.opacity,
+                visible: layer.visible,
                 bounds: layer.bounds.into(),
             })
             .collect();
         Self {
             show_surface: scene.show_surface,
             show_grid: scene.show_grid,
+            show_rasters: scene.show_rasters,
             layers,
             selected,
         }
@@ -150,11 +155,13 @@ mod tests {
         let snapshot = SceneSnapshot::from_document(&scene, Some(1));
         assert!(snapshot.show_surface);
         assert!(snapshot.show_grid);
+        assert!(snapshot.show_rasters);
         assert_eq!(snapshot.layers.len(), 2);
         assert_eq!(snapshot.layers[0].index, 0);
         assert_eq!(snapshot.layers[0].name, "орто");
         assert_eq!(snapshot.layers[0].path, "ortho.png");
         assert_eq!(snapshot.layers[0].opacity, 1.0);
+        assert!(snapshot.layers[0].visible);
         assert_eq!(snapshot.layers[1].index, 1);
         assert_eq!(snapshot.layers[1].opacity, 0.5);
         assert_eq!(snapshot.selected, Some(1));
@@ -185,11 +192,13 @@ mod tests {
         assert_eq!(value["selected"], serde_json::json!(0));
         assert_eq!(value["show_surface"], serde_json::json!(true));
         assert_eq!(value["show_grid"], serde_json::json!(true));
+        assert_eq!(value["show_rasters"], serde_json::json!(true));
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], serde_json::json!(0));
         assert_eq!(layer["name"], serde_json::json!("а"));
         assert_eq!(layer["path"], serde_json::json!("a.png"));
         assert_eq!(layer["opacity"], serde_json::json!(1.0));
+        assert_eq!(layer["visible"], serde_json::json!(true));
         assert!(layer["bounds"]["min_x"].is_number());
         assert!(layer["bounds"]["max_y"].is_number());
     }
@@ -205,6 +214,33 @@ mod tests {
         let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
         assert_eq!(value["show_surface"], serde_json::json!(false));
         assert_eq!(value["show_grid"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn snapshot_reflects_raster_visibility_without_changing_layers_or_selection() {
+        let mut scene = SceneDocument::new();
+        for name in ["первый", "второй"] {
+            scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                Path::new("r.png").to_path_buf(),
+                100,
+                100,
+            ));
+        }
+        scene.show_rasters = false;
+        scene.set_raster_layer_visible(0, false);
+
+        let snapshot = SceneSnapshot::from_document(&scene, Some(1));
+        assert!(!snapshot.show_rasters);
+        assert!(!snapshot.layers[0].visible);
+        assert!(snapshot.layers[1].visible);
+        assert_eq!(snapshot.layers.len(), 2);
+        assert_eq!(snapshot.selected, Some(1));
+
+        let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
+        assert_eq!(value["show_rasters"], serde_json::json!(false));
+        assert_eq!(value["layers"][0]["visible"], serde_json::json!(false));
+        assert_eq!(value["layers"][1]["visible"], serde_json::json!(true));
     }
 
     #[test]

@@ -22,12 +22,14 @@ export type RasterLayerDto = {
   name: string;
   path: string;
   opacity: number;
+  visible: boolean;
   bounds: RectDto;
 };
 
 export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
+  show_rasters: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
 };

@@ -45,6 +45,10 @@ pub enum EngineCommand {
     SetSurfaceVisible { visible: bool, reply: ReplySender },
     /// Включить или выключить отображение координатной сетки.
     SetGridVisible { visible: bool, reply: ReplySender },
+    /// Включить или выключить отображение всех растровых слоёв сразу.
+    SetRastersVisible { visible: bool, reply: ReplySender },
+    /// Включить или выключить индивидуальную видимость растрового слоя.
+    SetRasterVisible { index: usize, visible: bool, reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },

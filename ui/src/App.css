@@ -222,6 +222,89 @@ body {
   word-break: break-all;
 }
 
+.raster-card {
+  border-radius: 6px;
+  border: 1px solid #2a2e37;
+  background: #1d2027;
+}
+
+.raster-card:hover {
+  border-color: #3a4a5a;
+}
+
+.raster-card-selected,
+.raster-card-selected:hover {
+  border-color: #4caf7d;
+  background: #1f2b26;
+}
+
+.raster-card-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px;
+}
+
+.raster-card-check {
+  display: flex;
+  align-items: center;
+  padding: 0 2px 0 4px;
+  cursor: pointer;
+}
+
+.raster-card-check input {
+  accent-color: #2b5a8c;
+  cursor: pointer;
+}
+
+.raster-card-check input:disabled {
+  cursor: default;
+}
+
+.raster-card .raster-card-toggle {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.raster-card .raster-card-toggle:hover {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.layer-arrow {
+  display: inline-block;
+  width: 14px;
+  color: #9aa0ac;
+}
+
+.layer-select-button {
+  align-self: center;
+  flex: none;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.raster-card-body {
+  padding: 0 10px 8px 32px;
+  border-top: 1px solid #2a2e37;
+}
+
+.raster-card-body .layer-path {
+  margin: 6px 0 2px;
+}
+
+.raster-card-body .layer-meta {
+  margin: 2px 0;
+  display: block;
+}
+
+.rasters-header {
+  margin-top: 14px;
+}
+
 .rasters-footer {
   display: flex;
   justify-content: flex-end;

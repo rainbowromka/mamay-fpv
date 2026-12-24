@@ -137,6 +137,7 @@ export default function App() {
   const layers = snapshot?.layers ?? [];
   const showSurface = snapshot?.show_surface ?? true;
   const showGrid = snapshot?.show_grid ?? true;
+  const showRasters = snapshot?.show_rasters ?? true;
   const engineReady = state.kind === "running";
 
   return (
@@ -192,11 +193,15 @@ export default function App() {
 
       {activeTab === "rasters" && (
         <RastersTab
+          showRasters={showRasters}
           layers={layers}
           selected={selected}
           busy={busy}
           engineReady={engineReady}
           actionMessage={actionMessage}
+          onShowRastersChange={(visible) =>
+            runCommand(() => invoke("set_rasters_visible", { visible }), null)
+          }
           onImport={() =>
             runCommand(() => invoke("import_raster"), "Растр импортирован")
           }
@@ -208,6 +213,9 @@ export default function App() {
           }
           onDelete={(index) =>
             runCommand(() => invoke("delete_raster", { index }), "Слой удалён")
+          }
+          onLayerVisibilityChange={(index, visible) =>
+            runCommand(() => invoke("set_raster_visible", { index, visible }), null)
           }
         />
       )}

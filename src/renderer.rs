@@ -115,6 +115,7 @@ impl std::error::Error for RenderError {}
 struct GpuRaster {
     bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
+    visible: bool,
 }
 
 pub struct Renderer {
@@ -130,6 +131,7 @@ pub struct Renderer {
     surface_index_count: u32,
     surface_visible: bool,
     grid_visible: bool,
+    rasters_visible: bool,
     line_vertex_buffer: wgpu::Buffer,
     line_vertex_count: u32,
     marker_buffer: wgpu::Buffer,
@@ -343,6 +345,7 @@ impl Renderer {
             surface_index_count: SceneDocument::SURFACE_INDICES.len() as u32,
             surface_visible: scene.show_surface,
             grid_visible: scene.show_grid,
+            rasters_visible: scene.show_rasters,
             line_vertex_buffer,
             line_vertex_count: 0,
             marker_buffer,
@@ -412,6 +415,21 @@ impl Renderer {
         self.grid_visible = visible;
     }
 
+    /// Включает/выключает отрисовку всех растров сразу без удаления текстур.
+    pub fn set_rasters_visible(&mut self, visible: bool) {
+        self.rasters_visible = visible;
+    }
+
+    /// Включает/выключает отрисовку одного растрового слоя по индексу без
+    /// удаления его GPU-ресурсов; `false`, если индекс вне списка.
+    pub fn set_raster_visible(&mut self, index: usize, visible: bool) -> bool {
+        let Some(raster) = self.rasters.get_mut(index) else {
+            return false;
+        };
+        raster.visible = visible;
+        true
+    }
+
     /// Обновляет статические линии сцены (сетку и оси); вызывается при смене
     /// масштаба или сдвиге окна видимости. Буфер выделен с запасом под
     /// максимальную сетку (шаг 1 м на всю сцену) плюс оси.
@@ -454,7 +472,7 @@ impl Renderer {
 
     /// Загружает изображение слоя в текстуру и добавляет GPU-ресурсы в конец
     /// списка; индекс совпадает с индексом слоя в документе сцены.
-    pub fn add_raster(&mut self, image: &DecodedImage, bounds: Rect, opacity: f32) {
+    pub fn add_raster(&mut self, image: &DecodedImage, bounds: Rect, opacity: f32, visible: bool) {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("raster-texture"),
             size: wgpu::Extent3d {
@@ -515,7 +533,11 @@ impl Renderer {
         });
         self.queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
 
-        self.rasters.push(GpuRaster { bind_group, vertex_buffer });
+        self.rasters.push(GpuRaster {
+            bind_group,
+            vertex_buffer,
+            visible,
+        });
     }
 
     /// Удаляет GPU-ресурсы слоя по индексу документа; `None`, если индекса нет.
@@ -595,7 +617,9 @@ impl Renderer {
             // Все объекты на Z = 0, поэтому наложение задаётся порядком
             // отрисовки (поверхность → растры → линии), а тест глубины у
             // растров и линий отключён: ряби на общей высоте не возникает.
-            if !self.rasters.is_empty() {
+            // Скрытые общей или индивидуальной галочкой растры пропускаются,
+            // но их текстуры и буферы остаются в `self.rasters`.
+            if self.rasters_visible && !self.rasters.is_empty() {
                 pass.set_pipeline(&self.raster_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_index_buffer(
@@ -603,6 +627,9 @@ impl Renderer {
                     wgpu::IndexFormat::Uint16,
                 );
                 for raster in &self.rasters {
+                    if !raster.visible {
+                        continue;
+                    }
                     pass.set_bind_group(1, &raster.bind_group, &[]);
                     pass.set_vertex_buffer(0, raster.vertex_buffer.slice(..));
                     pass.draw_indexed(0..RASTER_INDICES.len() as u32, 0, 0..1);

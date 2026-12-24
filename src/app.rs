@@ -326,6 +326,7 @@ impl App {
         let mut renderer = renderer;
         renderer.set_surface_visible(self.scene.show_surface);
         renderer.set_grid_visible(self.scene.show_grid);
+        renderer.set_rasters_visible(self.scene.show_rasters);
         window.request_redraw();
         self.is_focused = window.has_focus();
         self.last_frame = Some(Instant::now());
@@ -435,7 +436,7 @@ impl App {
         self.renderer
             .as_mut()
             .expect("проверка renderer перед вызовом")
-            .add_raster(&fitted, layer.bounds, layer.opacity);
+            .add_raster(&fitted, layer.bounds, layer.opacity, layer.visible);
         debug_assert_eq!(
             self.renderer
                 .as_ref()
@@ -512,6 +513,28 @@ impl App {
         Ok(())
     }
 
+    /// Включает/выключает общую видимость растров; индивидуальные флаги
+    /// слоёв, список и выбор не меняются.
+    fn set_rasters_visible(&mut self, visible: bool) -> PanelReply {
+        self.scene.show_rasters = visible;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_rasters_visible(visible);
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Меняет индивидуальную видимость слоя в документе и на GPU; неверный
+    /// индекс отклоняется без изменения документа, выбора и GPU.
+    fn set_raster_visible(&mut self, index: usize, visible: bool) -> PanelReply {
+        if !self.scene.set_raster_layer_visible(index, visible) {
+            return Err(PanelError::InvalidLayerIndex { index });
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_raster_visible(index, visible);
+        }
+        Ok(self.snapshot())
+    }
+
     /// Выполняет команду панели с ответом через канал (см. `EngineCommand`).
     /// Успешный ответ сопровождается `request_redraw()` и событием со снимком
     /// состояния; ошибка уходит только в ответ вызвавшему.
@@ -542,6 +565,14 @@ impl App {
                     renderer.set_grid_visible(visible);
                 }
                 self.finish_panel_command(reply, Ok(self.snapshot()));
+            }
+            EngineCommand::SetRastersVisible { visible, reply } => {
+                let result = self.set_rasters_visible(visible);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetRasterVisible { index, visible, reply } => {
+                let result = self.set_raster_visible(index, visible);
+                self.finish_panel_command(reply, result);
             }
             EngineCommand::RequestSnapshot { reply } => {
                 let result = Ok(self.snapshot());
@@ -1266,6 +1297,77 @@ mod tests {
             &events[2],
             EngineEvent::SceneChanged(s) if s.show_surface && !s.show_grid
         ));
+    }
+
+    #[test]
+    fn panel_raster_visibility_keeps_layers_and_selection_and_preserves_individual_flags() {
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let mut app = App::with_event_sink(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+        for name in ["а", "б"] {
+            app.scene.add_raster_layer(RasterLayer::new(
+                name.to_owned(),
+                std::path::Path::new("x.png").to_path_buf(),
+                10,
+                10,
+            ));
+        }
+        app.selected_layer = Some(1);
+
+        // Скрываем первый растр его галочкой.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterVisible {
+            index: 0,
+            visible: false,
+            reply,
+        })
+        .expect("видимость существующего слоя меняется");
+        assert!(snapshot.show_rasters);
+        assert!(!snapshot.layers[0].visible);
+        assert!(snapshot.layers[1].visible);
+        assert_eq!(snapshot.layers.len(), 2);
+        assert_eq!(snapshot.selected, Some(1));
+        assert!(!app.scene.raster_layers[0].visible);
+
+        // Общая галочка скрывает все, но индивидуальные галочки не сбрасывает.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRastersVisible {
+            visible: false,
+            reply,
+        })
+        .expect("общая видимость меняется");
+        assert!(!snapshot.show_rasters);
+        assert!(!app.scene.show_rasters);
+        assert!(!snapshot.layers[0].visible);
+        assert!(snapshot.layers[1].visible);
+        assert!(!app.scene.is_raster_layer_drawn(0));
+        assert!(!app.scene.is_raster_layer_drawn(1));
+        assert_eq!(snapshot.layers.len(), 2);
+        assert_eq!(snapshot.selected, Some(1));
+
+        // Возврат общей галочки возвращает только индивидуально включённые.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRastersVisible {
+            visible: true,
+            reply,
+        })
+        .expect("общая видимость возвращается");
+        assert!(snapshot.show_rasters);
+        assert!(app.scene.is_raster_layer_drawn(1));
+        assert!(!app.scene.is_raster_layer_drawn(0));
+
+        // Неверный индекс: ошибка, документ и выбор неизменны, событие не шлётся.
+        let error = run_panel(&mut app, |reply| EngineCommand::SetRasterVisible {
+            index: 7,
+            visible: false,
+            reply,
+        })
+        .expect_err("индекс вне списка отклонён");
+        assert_eq!(error, PanelError::InvalidLayerIndex { index: 7 });
+        assert_eq!(app.scene.raster_layers.len(), 2);
+        assert_eq!(app.selected_layer, Some(1));
+
+        let events = events.lock().expect("блокировка событий");
+        assert_eq!(events.len(), 3, "три успешные команды шлют ровно три SceneChanged");
     }
 
     #[test]

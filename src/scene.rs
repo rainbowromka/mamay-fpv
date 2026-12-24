@@ -213,6 +213,18 @@ impl RasterLayer {
         self.bounds.max_y += dy;
     }
 
+    /// Меняет полуразмеры прямоугольника вокруг неподвижного центра: границы
+    /// пересчитываются симметрично относительно `center()`, угол не меняется.
+    pub fn set_half_size(&mut self, half: Vec2) {
+        let center = self.center();
+        self.bounds = Rect::new(
+            center.x - half.x,
+            center.y - half.y,
+            center.x + half.x,
+            center.y + half.y,
+        );
+    }
+
     /// Поворот в градусах, приведённый к диапазону `0…360` для отображения.
     pub fn rotation_degrees(&self) -> f32 {
         self.rotation.to_degrees().rem_euclid(360.0)

@@ -55,7 +55,9 @@ export default function RasterCard({
       ? "Перемещение: зажмите левую кнопку на картинке этого растра и тяните по XY. Esc или повторное нажатие кнопки — выход из режима."
       : activeKind === "rotate"
         ? "Поворот: зажмите левую кнопку на картинке и тяните вверх (против часовой) или вниз (по часовой); вся высота окна — 45°. Отпускание фиксирует угол, Esc откатывает жест и выходит."
-        : "Инструменты работают в окне сцены левой кнопкой мыши за картинку растра и недоступны, когда растр или общий слой растров скрыт.";
+        : activeKind === "scale"
+          ? "Масштаб: зажмите левую кнопку на картинке и тяните вверх (увеличение) или вниз (уменьшение); вся высота окна — 50% размера. Отпускание фиксирует размер, Esc откатывает жест и выходит."
+          : "Инструменты работают в окне сцены левой кнопкой мыши за картинку растра и недоступны, когда растр или общий слой растров скрыт.";
 
   return (
     <li
@@ -129,6 +131,14 @@ export default function RasterCard({
               onClick={() => onEditModeChange("rotate", layer.index, activeKind !== "rotate")}
             >
               Поворот
+            </button>
+            <button
+              type="button"
+              className={activeKind === "scale" ? "button button-active" : "button"}
+              disabled={toolsDisabled}
+              onClick={() => onEditModeChange("scale", layer.index, activeKind !== "scale")}
+            >
+              Масштаб
             </button>
           </div>
           <div className="raster-card-order">

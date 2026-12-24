@@ -1,4 +1,4 @@
-//! Режимы редактирования растрового слоя на сцене: перемещение и поворот мышью.
+//! Режимы редактирования растрового слоя на сцене: перемещение, поворот и масштаб мышью.
 //!
 //! Логика режима и жеста перетаскивания вынесена из `App` (см. `docs/AI.md`,
 //! раздел 7): здесь хранятся целевой слой, активный инструмент и параметры
@@ -29,13 +29,36 @@ pub fn rotation_delta_radians(
     ((start_cursor_y - current_cursor_y) / viewport_height) * FULL_VIEWPORT_ROTATION_RADIANS
 }
 
+/// Изменение масштаба за перетаскивание на всю высоту вьюпорта — 50% размера.
+pub const FULL_VIEWPORT_SCALE_CHANGE: f32 = 0.5;
+
+/// Минимальный полуразмер стороны слоя в метрах (сторона не меньше 1 м),
+/// чтобы масштабирование не вырождало прямоугольник в ноль или отрицание.
+pub const MIN_HALF_SIDE_METERS: f32 = 0.5;
+
+/// Множитель масштаба к размеру на момент нажатия по вертикальному смещению
+/// курсора: полная высота вьюпорта вверх — ×1.5 (+50%), вниз — ×0.5 (−50%).
+/// Возврат курсора в точку нажатия даёт ровно 1.0. Некорректная высота
+/// вьюпорта безопасно даёт 1.0.
+pub fn scale_factor(
+    start_cursor_y: f32,
+    current_cursor_y: f32,
+    viewport_height: f32,
+) -> f32 {
+    if viewport_height <= 0.0 || !viewport_height.is_finite() {
+        return 1.0;
+    }
+    1.0 + ((start_cursor_y - current_cursor_y) / viewport_height) * FULL_VIEWPORT_SCALE_CHANGE
+}
+
 /// Вид инструмента редактирования растра. В JSON передаётся строкой
-/// (`"move"`, `"rotate"`).
+/// (`"move"`, `"rotate"`, `"scale"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RasterEditKind {
     Move,
     Rotate,
+    Scale,
 }
 
 impl RasterEditKind {
@@ -44,6 +67,7 @@ impl RasterEditKind {
         match name {
             "move" => Some(Self::Move),
             "rotate" => Some(Self::Rotate),
+            "scale" => Some(Self::Scale),
             _ => None,
         }
     }
@@ -69,6 +93,10 @@ enum ActiveDrag {
     /// равен `start_rotation + delta(курсор)`, а не сумме мелких приращений —
     /// поэтому движение вверх-вниз и возврат курсора точно возвращают угол.
     Rotate { start_cursor_y: f32, start_rotation: f32, viewport_height: f32 },
+    /// Полуразмеры и позиция курсора в момент нажатия: размер в любой момент
+    /// жеста равен `start_half_size * factor(курсор)` с нижним ограничением,
+    /// без накопления мелких погрешностей.
+    Scale { start_cursor_y: f32, start_half_size: Vec2, viewport_height: f32 },
 }
 
 /// Активный режим редактирования конкретного слоя документа.
@@ -87,8 +115,8 @@ impl RasterEditState {
 
     /// Начинает перетаскивание, только если точка плоскости XY попадает в
     /// текущий (повёрнутый) прямоугольник целевого слоя; клик мимо картинки
-    /// захват не открывает ни в «Перемещении», ни в «Повороте». Возвращает
-    /// `true`, если захват начался.
+    /// захват не открывает ни в одном режиме. Возвращает `true`, если захват
+    /// начался.
     pub fn begin_drag(&mut self, layer: &RasterLayer, start: DragStart) -> bool {
         self.drag = None;
         if !layer.contains_point(start.point) {
@@ -101,6 +129,11 @@ impl RasterEditState {
                 start_rotation: layer.rotation,
                 viewport_height: start.viewport_height,
             },
+            RasterEditKind::Scale => ActiveDrag::Scale {
+                start_cursor_y: start.cursor_y,
+                start_half_size: layer.half_size(),
+                viewport_height: start.viewport_height,
+            },
         });
         true
     }
@@ -111,7 +144,8 @@ impl RasterEditState {
 
     /// Обновляет активный жест по текущему положению курсора. Для перемещения
     /// нужна точка плоскости XY `point` (перенос слоя строго по XY), для
-    /// поворота — только экранная `cursor_y`. Возвращает `true`, если слой изменился.
+    /// поворота и масштаба — только экранная `cursor_y`. Возвращает `true`,
+    /// если слой изменился.
     pub fn update_drag(
         &mut self,
         layer: &mut RasterLayer,
@@ -139,23 +173,40 @@ impl RasterEditState {
                 layer.rotation = next;
                 true
             }
+            Some(ActiveDrag::Scale { start_cursor_y, start_half_size, viewport_height }) => {
+                let factor = scale_factor(start_cursor_y, cursor_y, viewport_height);
+                let half = start_half_size * factor;
+                let next = Vec2::new(
+                    half.x.max(MIN_HALF_SIDE_METERS),
+                    half.y.max(MIN_HALF_SIDE_METERS),
+                );
+                if (next - layer.half_size()).length() < 1e-6 {
+                    return false;
+                }
+                layer.set_half_size(next);
+                true
+            }
             None => false,
         }
     }
 
     /// Сбрасывает текущее перетаскивание без отката: отпускание кнопки мыши
-    /// фиксирует достигнутое положение или угол.
+    /// фиксирует достигнутое положение, угол или размер.
     pub fn end_drag(&mut self) {
         self.drag = None;
     }
 
     /// Отменяет незавершённый жест (например, по `Esc` или потере фокуса):
-    /// поворот возвращается к углу до нажатия кнопки мыши. Возвращает `true`,
-    /// если активный жест был сброшен.
+    /// поворот возвращает угол, масштаб — размер до нажатия кнопки мыши.
+    /// Возвращает `true`, если активный жест был сброшен.
     pub fn rollback_drag(&mut self, layer: &mut RasterLayer) -> bool {
         match self.drag.take() {
             Some(ActiveDrag::Rotate { start_rotation, .. }) => {
                 layer.rotation = start_rotation;
+                true
+            }
+            Some(ActiveDrag::Scale { start_half_size, .. }) => {
+                layer.set_half_size(start_half_size);
                 true
             }
             Some(ActiveDrag::Move { .. }) => true,
@@ -210,7 +261,8 @@ mod tests {
     fn kind_parses_from_panel_name_and_serializes_lowercase() {
         assert_eq!(RasterEditKind::from_name("move"), Some(RasterEditKind::Move));
         assert_eq!(RasterEditKind::from_name("rotate"), Some(RasterEditKind::Rotate));
-        assert_eq!(RasterEditKind::from_name("scale"), None);
+        assert_eq!(RasterEditKind::from_name("scale"), Some(RasterEditKind::Scale));
+        assert_eq!(RasterEditKind::from_name("unknown"), None);
         assert_eq!(
             serde_json::to_value(RasterEditKind::Move).unwrap(),
             serde_json::json!("move")
@@ -218,6 +270,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RasterEditKind::Rotate).unwrap(),
             serde_json::json!("rotate")
+        );
+        assert_eq!(
+            serde_json::to_value(RasterEditKind::Scale).unwrap(),
+            serde_json::json!("scale")
         );
     }
 
@@ -342,6 +398,64 @@ mod tests {
         assert_eq!(layer.rotation, committed);
         assert!(!edit.rollback_drag(&mut layer));
         assert!((layer.rotation - committed).abs() < 1e-7);
+    }
+
+    #[test]
+    fn scale_factor_math_full_height_direction_and_zero_viewport() {
+        assert!((scale_factor(800.0, 0.0, 800.0) - 1.5).abs() < 1e-6);
+        assert!((scale_factor(0.0, 800.0, 800.0) - 0.5).abs() < 1e-6);
+        assert!((scale_factor(800.0, 400.0, 800.0) - 1.25).abs() < 1e-6);
+        assert_eq!(scale_factor(123.0, 123.0, 900.0), 1.0);
+        assert_eq!(scale_factor(300.0, 0.0, 0.0), 1.0);
+        assert_eq!(scale_factor(300.0, 0.0, -10.0), 1.0);
+        assert_eq!(scale_factor(300.0, 0.0, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn scale_drag_is_uniform_around_center_on_z0_with_min_clamp_and_rollback() {
+        let mut layer = sample_layer();
+        layer.bounds = crate::scene::Rect::new(120.0 - 40.0, -40.0 - 10.0, 120.0 + 40.0, -40.0 + 10.0);
+        layer.rotation = 30f32.to_radians();
+        let center = layer.center();
+        let mut edit = RasterEditState::new(RasterEditKind::Scale, 0);
+
+        // Клик мимо картинки не начинает масштабирование.
+        assert!(!edit.begin_drag(&layer, press(Vec2::new(500.0, 500.0), 300.0)));
+
+        // Сдвиг вверх на полвьюпорта (400 из 800) — +25% к размеру: 80×20 -> 100×25.
+        assert!(edit.begin_drag(&layer, press(center, 600.0)));
+        assert!(edit.update_drag(&mut layer, None, 200.0));
+        let half = layer.half_size();
+        assert!((half.x - 50.0).abs() < 1e-4 && (half.y - 12.5).abs() < 1e-4, "half: {half}");
+        assert!((layer.center() - center).length() < 1e-4, "центр неподвижен");
+        assert!((layer.rotation.to_degrees() - 30.0).abs() < 1e-4, "угол не меняется");
+        for corner in layer.quad_corners() {
+            assert_eq!(corner.z, SURFACE_Z);
+        }
+
+        // Возврат курсора в точку нажатия возвращает исходный размер точно.
+        assert!(edit.update_drag(&mut layer, None, 600.0));
+        assert!((layer.half_size() - Vec2::new(40.0, 10.0)).length() < 1e-5);
+
+        // Сильное движение вниз упирается в минимальный размер, не вырождая слой.
+        assert!(edit.update_drag(&mut layer, None, 5000.0));
+        let min_half = layer.half_size();
+        assert_eq!(min_half, Vec2::splat(MIN_HALF_SIDE_METERS));
+
+        // Esc откатывает размер к размеру до нажатия (min_half после первого end_drag).
+        edit.end_drag();
+        assert!(edit.begin_drag(&layer, press(center, 600.0)));
+        assert!(edit.update_drag(&mut layer, None, 200.0));
+        assert!(edit.rollback_drag(&mut layer));
+        assert!((layer.half_size() - min_half).length() < 1e-5);
+
+        // Отпускание кнопки фиксирует новый размер.
+        assert!(edit.begin_drag(&layer, press(center, 600.0)));
+        assert!(edit.update_drag(&mut layer, None, 200.0));
+        let committed = layer.half_size();
+        edit.end_drag();
+        assert_eq!(layer.half_size(), committed);
+        assert!(!edit.rollback_drag(&mut layer));
     }
 
     #[test]

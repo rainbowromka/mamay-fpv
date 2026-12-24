@@ -522,9 +522,10 @@ mod tests {
 
     #[test]
     fn unknown_edit_kind_is_rejected_before_sending() {
-        assert_eq!(RasterEditKind::from_name("scale"), None);
+        assert_eq!(RasterEditKind::from_name("unknown"), None);
         assert_eq!(RasterEditKind::from_name("move"), Some(RasterEditKind::Move));
         assert_eq!(RasterEditKind::from_name("rotate"), Some(RasterEditKind::Rotate));
+        assert_eq!(RasterEditKind::from_name("scale"), Some(RasterEditKind::Scale));
     }
 
     #[test]

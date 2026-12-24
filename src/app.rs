@@ -591,7 +591,7 @@ impl App {
     /// Включает режим редактирования (`Some(index)`) на слое документа или
     /// выключает его (`None`). Режимы взаимоисключающие: включение нового
     /// инструмента заменяет предыдущий, выбирает слой и завершает незаконченный
-    /// жест (с откатом недоведённого поворота). Выключение сохраняет выбор.
+    /// жест (с откатом недоведённого поворота или масштаба). Выключение сохраняет выбор.
     fn set_raster_edit_mode(&mut self, kind: RasterEditKind, index: Option<usize>) -> PanelReply {
         match index {
             None => {
@@ -615,7 +615,7 @@ impl App {
     }
 
     /// Выключает активный режим редактирования (кнопка панели или `Esc` в окне
-    /// сцены), откатывает незаконченный жест поворота и сообщает панели свежий снимок.
+    /// сцены), откатывает незаконченный жест поворота/масштаба и сообщает панели свежий снимок.
     fn exit_raster_edit_mode(&mut self) {
         if self.raster_edit.is_some() {
             self.rollback_active_raster_drag();
@@ -2161,6 +2161,51 @@ mod tests {
         assert!(!app.raster_edit.as_ref().unwrap().is_dragging());
         assert!(app.raster_edit.is_some(), "потеря фокуса не выключает режим");
         assert!((app.scene.raster_layers[0].rotation.to_degrees() - 32.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn scale_mode_switches_from_panel_and_scales_uniformly_with_rollback() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        app.scene.raster_layers[1].bounds = Rect::new(100.0, 200.0, 180.0, 240.0); // 80×40, центр (140, 220)
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Scale,
+            index: Some(1),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.edit_mode,
+            Some(RasterEditModeDto { kind: RasterEditKind::Scale, layer: 1 })
+        );
+        assert_eq!(snapshot.selected, Some(1));
+
+        // Вся высота вьюпорта вверх (720 из 720) = +50%: 80×40 -> 120×60.
+        let other_half = app.scene.raster_layers[0].half_size();
+        let layer = app.scene.raster_layers[1].clone();
+        let start = DragStart { point: layer.center(), cursor_y: 720.0, viewport_height: 720.0 };
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, start));
+        assert!(app.update_raster_drag(None, 0.0));
+        assert!((app.scene.raster_layers[1].half_size() - glam::Vec2::new(60.0, 30.0)).length() < 1e-4);
+        assert!((app.scene.raster_layers[1].center() - layer.center()).length() < 1e-4);
+        for corner in app.scene.raster_layers[1].quad_corners() {
+            assert_eq!(corner.z, SURFACE_Z);
+        }
+        assert!(app.end_raster_drag());
+        assert_eq!(app.scene.raster_layers[0].half_size(), other_half);
+        let snapshot = app.snapshot();
+        let scaled_dto = snapshot.layers.iter().find(|l| l.index == 1).unwrap();
+        assert!((scaled_dto.bounds.max_x - scaled_dto.bounds.min_x - 120.0).abs() < 1e-3);
+
+        // Esc во время второго жеста откатывает размер к зафиксированному (120×60).
+        let layer = app.scene.raster_layers[1].clone();
+        let start = DragStart { point: layer.center(), cursor_y: 600.0, viewport_height: 720.0 };
+        assert!(app.raster_edit.as_mut().unwrap().begin_drag(&layer, start));
+        assert!(app.update_raster_drag(None, 1200.0));
+        app.exit_raster_edit_mode();
+        assert!(app.raster_edit.is_none());
+        assert!((app.scene.raster_layers[1].half_size() - glam::Vec2::new(60.0, 30.0)).length() < 1e-4);
     }
 
     #[test]

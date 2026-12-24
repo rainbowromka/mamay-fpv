@@ -17,7 +17,7 @@ export type EngineEventPayload = {
 
 export type RectDto = { min_x: number; min_y: number; max_x: number; max_y: number };
 
-export type RasterEditKind = "move" | "rotate";
+export type RasterEditKind = "move" | "rotate" | "scale";
 
 export type RasterEditModeDto = {
   kind: RasterEditKind;

@@ -69,6 +69,8 @@ pub struct SceneSnapshot {
     pub show_surface: bool,
     pub show_grid: bool,
     pub show_rasters: bool,
+    /// Включён ли режим полупрозрачности (при выключенном все растры 100% непрозрачны).
+    pub raster_opacity_enabled: bool,
     /// Слои от верхнего на сцене к нижнему: верхний на сцене (рисуемый последним
     /// из `raster_layers`) стоит первым в списке панели. Поле `index` каждого
     /// DTO остаётся индексом документа/GPU для команд панели.
@@ -104,6 +106,7 @@ impl SceneSnapshot {
             show_surface: scene.show_surface,
             show_grid: scene.show_grid,
             show_rasters: scene.show_rasters,
+            raster_opacity_enabled: scene.raster_opacity_enabled,
             layers,
             selected,
             edit_mode,
@@ -199,6 +202,7 @@ mod tests {
         assert_eq!(snapshot.layers[1].name, "орто");
         assert_eq!(snapshot.layers[1].opacity, 1.0);
         assert_eq!(snapshot.layers[1].rotation, 0.0);
+        assert!(!snapshot.raster_opacity_enabled, "по умолчанию режим полупрозрачности выключен");
         assert_eq!(snapshot.selected, Some(0));
         assert_eq!(snapshot.edit_mode, None);
         // Границы первого в документе слоя: 2000×1000 вписано в 1000 м по ширине.

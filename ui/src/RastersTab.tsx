@@ -3,6 +3,7 @@ import type { RasterEditKind, RasterEditModeDto, RasterLayerDto } from "./types"
 
 type RastersTabProps = {
   showRasters: boolean;
+  rasterOpacityEnabled: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
   editMode: RasterEditModeDto | null;
@@ -16,10 +17,13 @@ type RastersTabProps = {
   onLayerVisibilityChange: (index: number, visible: boolean) => void;
   onEditModeChange: (kind: RasterEditKind, index: number, enabled: boolean) => void;
   onMoveOrder: (index: number, up: boolean) => void;
+  onRasterOpacityEnabledChange: (enabled: boolean) => void;
+  onLayerOpacityChange: (index: number, opacity: number) => void;
 };
 
 export default function RastersTab({
   showRasters,
+  rasterOpacityEnabled,
   layers,
   selected,
   editMode,
@@ -33,6 +37,8 @@ export default function RastersTab({
   onLayerVisibilityChange,
   onEditModeChange,
   onMoveOrder,
+  onRasterOpacityEnabledChange,
+  onLayerOpacityChange,
 }: RastersTabProps) {
   return (
     <section className="rasters">
@@ -48,6 +54,21 @@ export default function RastersTab({
       <p className="hint">
         Общая видимость всех растровых слоёв. Снятие галочки скрывает все растры сразу, но сохраняет
         список и их индивидуальные галочки. Сверху в списке — верхний растр на сцене.
+      </p>
+
+      <label className="checkbox-row">
+        <input
+          type="checkbox"
+          checked={rasterOpacityEnabled}
+          disabled={busy || !engineReady}
+          onChange={(event) => onRasterOpacityEnabledChange(event.target.checked)}
+        />
+        <span>Режим полупрозрачности</span>
+      </label>
+      <p className="hint">
+        По умолчанию выключен — все растры рисуются 100% непрозрачными. Ползунок «Прозрачность» в
+        карточке растра включает режим автоматически. Клавиша T в окне сцены переключает режим,
+        сохраняя значения ползунков.
       </p>
 
       <div className="rasters-header">
@@ -84,6 +105,8 @@ export default function RastersTab({
                 onVisibilityChange={onLayerVisibilityChange}
                 onEditModeChange={onEditModeChange}
                 onMoveOrder={onMoveOrder}
+                opacityEnabled={rasterOpacityEnabled}
+                onOpacityChange={onLayerOpacityChange}
               />
             );
           })}
@@ -106,7 +129,8 @@ export default function RastersTab({
         Нажатие на строку слоя раскрывает карточку. Кнопки «↑» и «↓» внутри карточки меняют порядок
         наложения растра на сцене и в списке. Включайте «Перемещение» или «Поворот» и тяните растр
         левой кнопкой мыши за его картинку в окне сцены; Esc выключает режим. Горячие клавиши окна
-        сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление.
+        сцены: I — импорт, PageUp/PageDown — выбор, Delete — удаление, T — переключение режима
+        полупрозрачности.
       </p>
     </section>
   );

@@ -41,6 +41,8 @@ export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
   show_rasters: boolean;
+  /** Включён ли режим полупрозрачности (иначе все растры рисуются 100% непрозрачными). */
+  raster_opacity_enabled: boolean;
   /** Слои от верхнего на сцене к нижнему (новый импортированный — первым). */
   layers: RasterLayerDto[];
   selected: number | null;

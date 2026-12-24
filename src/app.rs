@@ -131,6 +131,11 @@ fn window_attributes(geometry: Option<SceneWindowGeometry>) -> WindowAttributes 
     }
 }
 
+/// Физический код клавиши переключения режима полупрозрачности (`T`, не зависит от раскладки).
+fn is_opacity_toggle_key(code: KeyCode) -> bool {
+    matches!(code, KeyCode::KeyT)
+}
+
 /// Сопоставляет физические клавиши клавишам перемещения камеры редактора.
 fn move_key_for(code: KeyCode) -> Option<MoveKey> {
     match code {
@@ -460,7 +465,12 @@ impl App {
         self.renderer
             .as_mut()
             .expect("проверка renderer перед вызовом")
-            .add_raster(&fitted, layer.quad_corners(), layer.opacity, layer.visible);
+            .add_raster(
+                &fitted,
+                layer.quad_corners(),
+                layer.effective_opacity(self.scene.raster_opacity_enabled),
+                layer.visible,
+            );
         debug_assert_eq!(
             self.renderer
                 .as_ref()
@@ -550,6 +560,48 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Перезаливает альфу всех GPU-растров с учётом текущего режима
+    /// полупрозрачности (вершинный буфер 4 вершин, текстуры не трогаются).
+    fn sync_rasters_opacity_to_gpu(&mut self) {
+        let enabled = self.scene.raster_opacity_enabled;
+        if let Some(renderer) = &mut self.renderer {
+            for (index, layer) in self.scene.raster_layers.iter().enumerate() {
+                renderer.update_raster_geometry(
+                    index,
+                    layer.quad_corners(),
+                    layer.effective_opacity(enabled),
+                );
+            }
+        }
+    }
+
+    /// Ползунок карточки: задаёт непрозрачность слоя и автоматически включает
+    /// режим полупрозрачности. Значение приходит в `0.0..=1.0` (клампится слоем).
+    fn set_raster_layer_opacity(&mut self, index: usize, opacity: f32) -> PanelReply {
+        let Some(layer) = self.scene.raster_layers.get_mut(index) else {
+            return Err(PanelError::InvalidLayerIndex { index });
+        };
+        layer.set_opacity(opacity);
+        self.scene.raster_opacity_enabled = true;
+        self.sync_rasters_opacity_to_gpu();
+        Ok(self.snapshot())
+    }
+
+    /// Включает/выключает режим полупрозрачности без изменения `opacity` слоёв.
+    fn set_raster_opacity_enabled(&mut self, enabled: bool) -> PanelReply {
+        self.scene.raster_opacity_enabled = enabled;
+        self.sync_rasters_opacity_to_gpu();
+        Ok(self.snapshot())
+    }
+
+    /// Горячая клавиша `T` в окне сцены: переключает режим полупрозрачности.
+    fn toggle_raster_opacity(&mut self) {
+        let next = !self.scene.raster_opacity_enabled;
+        if self.set_raster_opacity_enabled(next).is_ok() {
+            self.after_scene_mutation();
+        }
     }
 
     /// Сбрасывает режим редактирования, если его целевой слой перестал быть
@@ -652,8 +704,9 @@ impl App {
         if !edit.rollback_drag(layer) {
             return false;
         }
+        let opacity = layer.effective_opacity(self.scene.raster_opacity_enabled);
         if let Some(renderer) = &mut self.renderer {
-            renderer.update_raster_geometry(index, layer.quad_corners(), layer.opacity);
+            renderer.update_raster_geometry(index, layer.quad_corners(), opacity);
         }
         self.sync_selection();
         true
@@ -720,8 +773,9 @@ impl App {
         if !edit.update_drag(layer, point, cursor_y) {
             return false;
         }
+        let opacity = layer.effective_opacity(self.scene.raster_opacity_enabled);
         if let Some(renderer) = &mut self.renderer {
-            renderer.update_raster_geometry(index, layer.quad_corners(), layer.opacity);
+            renderer.update_raster_geometry(index, layer.quad_corners(), opacity);
         }
         self.sync_selection();
         true
@@ -815,6 +869,14 @@ impl App {
             }
             EngineCommand::MoveRasterLayer { index, up, reply } => {
                 let result = self.move_layer(index, up);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetRasterLayerOpacity { index, opacity, reply } => {
+                let result = self.set_raster_layer_opacity(index, opacity);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetRasterOpacityEnabled { enabled, reply } => {
+                let result = self.set_raster_opacity_enabled(enabled);
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::RequestSnapshot { reply } => {
@@ -1050,6 +1112,9 @@ impl ApplicationHandler<EngineCommand> for App {
                         KeyCode::PageDown => self.cycle_selection(1),
                         KeyCode::PageUp => self.cycle_selection(-1),
                         KeyCode::Delete => self.delete_selected_layer(),
+                        code if is_opacity_toggle_key(code) && !event.repeat => {
+                            self.toggle_raster_opacity();
+                        }
                         KeyCode::Escape => self.exit_raster_edit_mode(),
                         _ => {}
                     }
@@ -2206,6 +2271,94 @@ mod tests {
         app.exit_raster_edit_mode();
         assert!(app.raster_edit.is_none());
         assert!((app.scene.raster_layers[1].half_size() - glam::Vec2::new(60.0, 30.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn raster_opacity_slider_auto_enables_mode_and_t_toggle_preserves_values() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["низ", "верх"]);
+        assert!(!app.scene.raster_opacity_enabled);
+        assert!(!app.snapshot().raster_opacity_enabled);
+        assert_eq!(app.scene.raster_layers[0].effective_opacity(app.scene.raster_opacity_enabled), 1.0);
+
+        // Ползунок ставит прозрачность 25% (непрозрачность 0.75) и сам включает режим.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterLayerOpacity {
+            index: 0,
+            opacity: 0.75,
+            reply,
+        })
+        .expect("ползунок успешно меняет opacity");
+        assert!(snapshot.raster_opacity_enabled, "ползунок автоматически включает режим");
+        assert!((snapshot.layers.iter().find(|l| l.index == 0).unwrap().opacity - 0.75).abs() < 1e-6);
+        assert_eq!(snapshot.layers.iter().find(|l| l.index == 1).unwrap().opacity, 1.0);
+
+        // Кламп значений вне диапазона и неверный индекс.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterLayerOpacity {
+            index: 0,
+            opacity: -0.5,
+            reply,
+        })
+        .unwrap();
+        assert_eq!(snapshot.layers.iter().find(|l| l.index == 0).unwrap().opacity, 0.0);
+        let err = run_panel(&mut app, |reply| EngineCommand::SetRasterLayerOpacity {
+            index: 9,
+            opacity: 0.5,
+            reply,
+        })
+        .unwrap_err();
+        assert_eq!(err, PanelError::InvalidLayerIndex { index: 9 });
+
+        // Возвращаем 0.75 и проверяем T-переключение: флаг меняется, opacity сохраняется.
+        run_panel(&mut app, |reply| EngineCommand::SetRasterLayerOpacity {
+            index: 0,
+            opacity: 0.75,
+            reply,
+        })
+        .unwrap();
+        let events: Arc<Mutex<Vec<EngineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        app.event_sink = Some(Arc::new(move |event| {
+            captured.lock().expect("блокировка событий").push(event);
+        }));
+        app.scene.raster_layers[0].visible = true;
+
+        // Путь клавиши T (физический KeyT): выключает режим, но opacity остаётся 0.75.
+        assert!(is_opacity_toggle_key(KeyCode::KeyT));
+        assert!(!is_opacity_toggle_key(KeyCode::KeyR));
+        app.toggle_raster_opacity();
+        assert!(!app.scene.raster_opacity_enabled);
+        assert!(!app.snapshot().raster_opacity_enabled);
+        assert_eq!(app.scene.raster_layers[0].opacity, 0.75);
+        assert_eq!(
+            app.scene.raster_layers[0].effective_opacity(app.scene.raster_opacity_enabled),
+            1.0,
+            "при выключенном режиме растр рисуется 100% непрозрачным"
+        );
+        assert_eq!(app.scene.raster_layers[0].name, "низ");
+        assert!(app.scene.raster_layers[0].visible);
+
+        // Повторный T снова включает режим с прежним значением; панель получает SceneChanged.
+        app.toggle_raster_opacity();
+        assert!(app.scene.raster_opacity_enabled);
+        assert_eq!(app.scene.raster_layers[0].effective_opacity(app.scene.raster_opacity_enabled), 0.75);
+        {
+            let events = events.lock().expect("блокировка событий");
+            assert!(events.len() >= 2, "каждое переключение T шлёт SceneChanged");
+            let Some(EngineEvent::SceneChanged(snapshot)) = events.last() else {
+                panic!("после T ожидается SceneChanged");
+            };
+            assert!(snapshot.raster_opacity_enabled);
+            assert!((snapshot.layers.iter().find(|l| l.index == 0).unwrap().opacity - 0.75).abs() < 1e-6);
+        }
+
+        // Команда панели для галочки режима выключает режим, не трогая opacity.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterOpacityEnabled {
+            enabled: false,
+            reply,
+        })
+        .unwrap();
+        assert!(!snapshot.raster_opacity_enabled);
+        assert_eq!(snapshot.layers.iter().find(|l| l.index == 0).unwrap().opacity, 0.75);
     }
 
     #[test]

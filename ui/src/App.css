@@ -326,6 +326,22 @@ body {
   margin-right: 4px;
 }
 
+.raster-opacity {
+  margin-top: 10px;
+}
+
+.raster-opacity-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.raster-opacity-label input[type="range"] {
+  width: 100%;
+  accent-color: #2b5a8c;
+}
+
 .rasters-header {
   margin-top: 14px;
 }

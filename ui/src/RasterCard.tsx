@@ -31,6 +31,9 @@ type RasterCardProps = {
   onVisibilityChange: (index: number, visible: boolean) => void;
   onEditModeChange: (kind: RasterEditKind, index: number, enabled: boolean) => void;
   onMoveOrder: (index: number, up: boolean) => void;
+  /** Включён ли общий режим полупрозрачности (по снимку движка). */
+  opacityEnabled: boolean;
+  onOpacityChange: (index: number, opacity: number) => void;
 };
 
 export default function RasterCard({
@@ -45,10 +48,13 @@ export default function RasterCard({
   onVisibilityChange,
   onEditModeChange,
   onMoveOrder,
+  opacityEnabled,
+  onOpacityChange,
 }: RasterCardProps) {
   const [expanded, setExpanded] = useState(false);
   const centerX = (layer.bounds.min_x + layer.bounds.max_x) * 0.5;
   const centerY = (layer.bounds.min_y + layer.bounds.max_y) * 0.5;
+  const transparencyPercent = Math.round((1 - layer.opacity) * 100);
 
   const hint =
     activeKind === "move"
@@ -90,7 +96,7 @@ export default function RasterCard({
             {rowNumber}. {layer.name}
           </span>
           <span className="layer-meta">
-            {layerSize(layer)} · непрозрачность {layer.opacity.toFixed(2)} · поворот{" "}
+            {layerSize(layer)} · прозрачность {transparencyPercent}% · поворот{" "}
             {formatAngle(layer.rotation)}
           </span>
         </button>
@@ -163,6 +169,32 @@ export default function RasterCard({
             >
               ↓
             </button>
+          </div>
+          <div className="raster-opacity">
+            <label className="raster-opacity-label">
+              <span>Прозрачность: {transparencyPercent}%</span>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={transparencyPercent}
+                disabled={disabled}
+                aria-label={`Прозрачность растра «${layer.name}»`}
+                onChange={(event) => {
+                  const percent = Number(event.target.value);
+                  onOpacityChange(layer.index, (100 - percent) / 100);
+                }}
+              />
+            </label>
+            <p className="hint">
+              Режим полупрозрачности сейчас{" "}
+              {opacityEnabled
+                ? "включён — настройка прозрачности применяется"
+                : "выключен — растр 100% непрозрачный, настройка сохранена"}
+              . Ползунок включает режим автоматически. Клавиша T в окне сцены переключает режим без
+              сброса прозрачности (удобно для совмещения контуров при перемещении).
+            </p>
           </div>
           <p className="hint">{hint}</p>
         </div>

@@ -147,6 +147,13 @@ impl RasterLayer {
         self.opacity = opacity.clamp(0.0, 1.0);
     }
 
+    /// Непрозрачность, с которой слой рисуется на сцене: при выключенном
+    /// режиме полупрозрачности все растры рисуются полностью непрозрачными
+    /// (`1.0`), а настроенное значение `opacity` сохраняется.
+    pub fn effective_opacity(&self, opacity_enabled: bool) -> f32 {
+        if opacity_enabled { self.opacity } else { 1.0 }
+    }
+
     /// Для сортировки в списке: номер слоя (с 1) и имя.
     pub fn list_label(&self, index: usize) -> String {
         format!("{}. {}", index + 1, self.name)
@@ -270,6 +277,9 @@ pub struct SceneDocument {
     pub show_grid: bool,
     /// Показывать ли растровые слои целиком (общая видимость слоя растров).
     pub show_rasters: bool,
+    /// Включён ли режим полупрозрачности (применение `opacity` слоёв).
+    /// По умолчанию выключен — все растры рисуются непрозрачными.
+    pub raster_opacity_enabled: bool,
     /// Растровые слои в порядке добавления: нижние — раньше в списке.
     pub raster_layers: Vec<RasterLayer>,
 }
@@ -289,6 +299,7 @@ impl SceneDocument {
             show_surface: true,
             show_grid: true,
             show_rasters: true,
+            raster_opacity_enabled: false,
             raster_layers: Vec::new(),
         }
     }
@@ -731,6 +742,21 @@ mod tests {
         assert_eq!(layer.opacity, 0.0);
         layer.set_opacity(0.35);
         assert_eq!(layer.opacity, 0.35);
+    }
+
+    #[test]
+    fn effective_opacity_depends_on_mode_and_scene_default_is_off() {
+        let scene = SceneDocument::new();
+        assert!(!scene.raster_opacity_enabled, "по умолчанию полупрозрачность выключена");
+
+        let mut layer =
+            RasterLayer::new("а".to_owned(), Path::new("a.png").to_path_buf(), 10, 10);
+        assert_eq!(layer.effective_opacity(false), 1.0);
+        assert_eq!(layer.effective_opacity(true), 1.0);
+        layer.set_opacity(0.75);
+        assert_eq!(layer.effective_opacity(false), 1.0, "режим выкл — рисуем непрозрачно");
+        assert_eq!(layer.effective_opacity(true), 0.75, "режим вкл — применяем opacity");
+        assert_eq!(layer.opacity, 0.75, "само значение сохраняется");
     }
 
     #[test]

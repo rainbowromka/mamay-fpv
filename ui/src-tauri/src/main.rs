@@ -240,7 +240,31 @@ async fn set_raster_visible(
     .await
 }
 
-/// Включает инструмент редактирования растра `kind` (`"move"` или `"rotate"`) на слое `index`
+/// Задаёт непрозрачность слоя (`0.0..=1.0`) и включает режим полупрозрачности.
+#[tauri::command]
+async fn set_raster_layer_opacity(
+    state: State<'_, EngineState>,
+    index: usize,
+    opacity: f32,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetRasterLayerOpacity {
+        index,
+        opacity,
+        reply,
+    })
+    .await
+}
+
+/// Включает или выключает режим полупрозрачности растров целиком.
+#[tauri::command]
+async fn set_raster_opacity_enabled(
+    state: State<'_, EngineState>,
+    enabled: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetRasterOpacityEnabled { enabled, reply }).await
+}
+
+/// Включает инструмент редактирования растра `kind` (`"move"`, `"rotate"`, `"scale"`) на слое `index`
 /// или выключает активный режим (`index: null`). Режим хранится в движке.
 #[tauri::command]
 async fn set_raster_edit_mode(
@@ -324,7 +348,9 @@ fn main() {
             set_rasters_visible,
             set_raster_visible,
             set_raster_edit_mode,
-            move_raster_layer
+            move_raster_layer,
+            set_raster_layer_opacity,
+            set_raster_opacity_enabled
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -489,6 +515,7 @@ mod tests {
             show_surface: true,
             show_grid: true,
             show_rasters: true,
+            raster_opacity_enabled: false,
             edit_mode: None,
         }
     }
@@ -499,6 +526,7 @@ mod tests {
         assert_eq!(value["selected"], json!(0));
         assert_eq!(value["show_surface"], json!(true));
         assert_eq!(value["show_grid"], json!(true));
+        assert_eq!(value["raster_opacity_enabled"], json!(false));
         assert_eq!(value["show_rasters"], json!(true));
         assert_eq!(value["edit_mode"], Value::Null);
         let layer = &value["layers"][0];

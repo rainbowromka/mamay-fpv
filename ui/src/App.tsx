@@ -140,6 +140,7 @@ export default function App() {
   const showGrid = snapshot?.show_grid ?? true;
   const showRasters = snapshot?.show_rasters ?? true;
   const editMode = snapshot?.edit_mode ?? null;
+  const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
   const engineReady = state.kind === "running";
 
   return (
@@ -196,6 +197,7 @@ export default function App() {
       {activeTab === "rasters" && (
         <RastersTab
           showRasters={showRasters}
+          rasterOpacityEnabled={rasterOpacityEnabled}
           layers={layers}
           selected={selected}
           editMode={editMode}
@@ -233,6 +235,18 @@ export default function App() {
           onMoveOrder={(index, up) =>
             runCommand(() => invoke("move_raster_layer", { index, up }), null)
           }
+          onRasterOpacityEnabledChange={(enabled) =>
+            runCommand(() => invoke("set_raster_opacity_enabled", { enabled }), null)
+          }
+          onLayerOpacityChange={(index, opacity) => {
+            invoke("set_raster_layer_opacity", { index, opacity })
+              .then((result) => {
+                if (result && typeof result === "object" && "layers" in result) {
+                  setSnapshot(result as SceneSnapshot);
+                }
+              })
+              .catch((error) => setActionMessage(String(error)));
+          }}
         />
       )}
 

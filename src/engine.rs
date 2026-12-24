@@ -58,6 +58,12 @@ pub enum EngineCommand {
     /// (`up = true`, ближе к концу `raster_layers` и вверх по списку панели)
     /// или ниже (`up = false`) на сцене с синхронной перестановкой GPU-растра.
     MoveRasterLayer { index: usize, up: bool, reply: ReplySender },
+    /// Установить непрозрачность слоя `index` (`0.0..=1.0`) и автоматически
+    /// включить режим полупрозрачности (ползунок в карточке).
+    SetRasterLayerOpacity { index: usize, opacity: f32, reply: ReplySender },
+    /// Включить или выключить режим полупрозрачности целиком (значения
+    /// `opacity` слоёв при выключении сохраняются).
+    SetRasterOpacityEnabled { enabled: bool, reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },

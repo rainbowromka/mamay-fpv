@@ -58,6 +58,12 @@ pub enum EngineCommand {
     /// этого слоя в резерв до завершения или отмены) или отменить текущую
     /// постановку (`index: None`).
     SetBaselinePlacement { index: Option<usize>, reply: ReplySender },
+    /// Включить или выключить общий режим привязки по базисным линиям
+    /// (показ линий и квадратиков и захват точек у всех видимых растров).
+    SetBaselineModeEnabled { enabled: bool, reply: ReplySender },
+    /// Установить галочки «Масштабировать» (`scale`) и «Поворачивать» (`rotate`)
+    /// у слоя `index` для перетаскивания точек его базисной линии.
+    SetBaselineOptions { index: usize, scale: bool, rotate: bool, reply: ReplySender },
     /// Переставить растровый слой документа `index` на одну позицию выше
     /// (`up = true`, ближе к концу `raster_layers` и вверх по списку панели)
     /// или ниже (`up = false`) на сцене с синхронной перестановкой GPU-растра.

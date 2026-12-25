@@ -119,6 +119,12 @@ pub struct RasterLayer {
     /// Построенная базисная линия: две точки в долях полуразмера слоя,
     /// жёстко привязанные к картинке (`None`, пока линия не построена).
     pub baseline: Option<Baseline>,
+    /// Разрешено ли масштабировать растр при перетаскивании квадратика
+    /// базисной линии в общем режиме привязки (галочка карточки).
+    pub baseline_scale: bool,
+    /// Разрешено ли поворачивать растр при перетаскивании квадратика
+    /// базисной линии в общем режиме привязки (галочка карточки).
+    pub baseline_rotate: bool,
 }
 
 impl RasterLayer {
@@ -136,6 +142,8 @@ impl RasterLayer {
             visible: true,
             rotation: 0.0,
             baseline: None,
+            baseline_scale: true,
+            baseline_rotate: true,
         }
     }
 
@@ -237,6 +245,17 @@ impl RasterLayer {
         );
     }
 
+    /// Устанавливает полуразмеры и центр прямоугольника одновременно (для жеста
+    /// привязки, где центр сдвигается, чтобы удержать базисную точку на месте).
+    pub fn set_center_and_half_size(&mut self, center: Vec2, half: Vec2) {
+        self.bounds = Rect::new(
+            center.x - half.x,
+            center.y - half.y,
+            center.x + half.x,
+            center.y + half.y,
+        );
+    }
+
     /// Поворот в градусах, приведённый к диапазону `0…360` для отображения.
     pub fn rotation_degrees(&self) -> f32 {
         self.rotation.to_degrees().rem_euclid(360.0)
@@ -285,6 +304,9 @@ pub struct SceneDocument {
     /// Включён ли режим полупрозрачности (применение `opacity` слоёв).
     /// По умолчанию выключен — все растры рисуются непрозрачными.
     pub raster_opacity_enabled: bool,
+    /// Включён ли общий режим привязки по базисным линиям (общая галочка
+    /// вкладки «Растры»): показ линий и квадратиков и захват их точек.
+    pub baseline_mode_enabled: bool,
     /// Растровые слои в порядке добавления: нижние — раньше в списке.
     pub raster_layers: Vec<RasterLayer>,
 }
@@ -305,6 +327,7 @@ impl SceneDocument {
             show_grid: true,
             show_rasters: true,
             raster_opacity_enabled: false,
+            baseline_mode_enabled: false,
             raster_layers: Vec::new(),
         }
     }
@@ -718,6 +741,8 @@ mod tests {
         assert_eq!(layer.path, Path::new("ortho.png"));
         assert_eq!(layer.opacity, 1.0);
         assert!(layer.visible);
+        assert!(layer.baseline_scale && layer.baseline_rotate);
+        assert!(!SceneDocument::new().baseline_mode_enabled);
         // Ширина — исходная 1000 м, высота пропорциональна (500 м), центр в нуле.
         assert!((layer.bounds.max_x - layer.bounds.min_x - DEFAULT_RASTER_WIDTH).abs() < 1e-3);
         assert!(

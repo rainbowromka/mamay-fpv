@@ -45,12 +45,18 @@ export type RasterLayerDto = {
   rotation: number;
   /** Построена ли у слоя базисная линия. */
   has_baseline: boolean;
+  /** Масштабировать растр при перетаскивании точек линии привязки. */
+  baseline_scale: boolean;
+  /** Поворачивать растр при перетаскивании точек линии привязки. */
+  baseline_rotate: boolean;
 };
 
 export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
   show_rasters: boolean;
+  /** Включён ли общий режим привязки по базисным линиям. */
+  baseline_mode_enabled: boolean;
   /** Включён ли режим полупрозрачности (иначе все растры рисуются 100% непрозрачными). */
   raster_opacity_enabled: boolean;
   /** Слои от верхнего на сцене к нижнему (новый импортированный — первым). */

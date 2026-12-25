@@ -296,6 +296,32 @@ async fn set_baseline_placement(
     .await
 }
 
+/// Включает или выключает общий режим привязки по базисным линиям.
+#[tauri::command]
+async fn set_baseline_mode_enabled(
+    state: State<'_, EngineState>,
+    enabled: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetBaselineModeEnabled { enabled, reply }).await
+}
+
+/// Задаёт галочки «Масштабировать» и «Поворачивать» у слоя `index`.
+#[tauri::command]
+async fn set_baseline_options(
+    state: State<'_, EngineState>,
+    index: usize,
+    scale: bool,
+    rotate: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetBaselineOptions {
+        index,
+        scale,
+        rotate,
+        reply,
+    })
+    .await
+}
+
 /// Переставляет растровый слой документа `index` выше (`up = true`) или ниже
 /// (`up = false`) в порядке наложения на сцене и в списке панели.
 #[tauri::command]
@@ -363,6 +389,8 @@ fn main() {
             set_raster_visible,
             set_raster_edit_mode,
             set_baseline_placement,
+            set_baseline_mode_enabled,
+            set_baseline_options,
             move_raster_layer,
             set_raster_layer_opacity,
             set_raster_opacity_enabled
@@ -526,11 +554,14 @@ mod tests {
                 },
                 rotation: 0.0,
                 has_baseline: false,
+                baseline_scale: true,
+                baseline_rotate: true,
             }],
             selected: Some(0),
             show_surface: true,
             show_grid: true,
             show_rasters: true,
+            baseline_mode_enabled: false,
             raster_opacity_enabled: false,
             edit_mode: None,
             baseline_placement: None,
@@ -545,9 +576,12 @@ mod tests {
         assert_eq!(value["show_grid"], json!(true));
         assert_eq!(value["raster_opacity_enabled"], json!(false));
         assert_eq!(value["show_rasters"], json!(true));
+        assert_eq!(value["baseline_mode_enabled"], json!(false));
         assert_eq!(value["edit_mode"], Value::Null);
         assert_eq!(value["baseline_placement"], Value::Null);
         let layer = &value["layers"][0];
+        assert_eq!(layer["baseline_scale"], json!(true));
+        assert_eq!(layer["baseline_rotate"], json!(true));
         assert_eq!(layer["has_baseline"], json!(false));
         assert_eq!(layer["index"], json!(0));
         assert_eq!(layer["name"], json!("орто"));

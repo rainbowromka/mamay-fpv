@@ -55,6 +55,10 @@ pub struct RasterLayerDto {
     pub rotation: f32,
     /// Построена ли у слоя базисная линия (квадратики и линия на сцене).
     pub has_baseline: bool,
+    /// Галочка «Масштабировать» при перетаскивании точек базисной линии.
+    pub baseline_scale: bool,
+    /// Галочка «Поворачивать» при перетаскивании точек базисной линии.
+    pub baseline_rotate: bool,
 }
 
 /// Активный режим редактирования растра в снимке: какой инструмент включён
@@ -80,6 +84,8 @@ pub struct SceneSnapshot {
     pub show_surface: bool,
     pub show_grid: bool,
     pub show_rasters: bool,
+    /// Включён ли общий режим привязки по базисным линиям (общая галочка вкладки «Растры»).
+    pub baseline_mode_enabled: bool,
     /// Включён ли режим полупрозрачности (при выключенном все растры 100% непрозрачны).
     pub raster_opacity_enabled: bool,
     /// Слои от верхнего на сцене к нижнему: верхний на сцене (рисуемый последним
@@ -114,12 +120,15 @@ impl SceneSnapshot {
                 bounds: layer.bounds.into(),
                 rotation: layer.rotation_degrees(),
                 has_baseline: layer.baseline.is_some(),
+                baseline_scale: layer.baseline_scale,
+                baseline_rotate: layer.baseline_rotate,
             })
             .collect();
         Self {
             show_surface: scene.show_surface,
             show_grid: scene.show_grid,
             show_rasters: scene.show_rasters,
+            baseline_mode_enabled: scene.baseline_mode_enabled,
             raster_opacity_enabled: scene.raster_opacity_enabled,
             layers,
             selected,
@@ -258,6 +267,7 @@ mod tests {
         assert_eq!(value["show_surface"], serde_json::json!(true));
         assert_eq!(value["show_grid"], serde_json::json!(true));
         assert_eq!(value["show_rasters"], serde_json::json!(true));
+        assert_eq!(value["baseline_mode_enabled"], serde_json::json!(false));
         assert_eq!(value["edit_mode"], serde_json::json!({"kind": "move", "layer": 0}));
         assert_eq!(
             value["baseline_placement"],
@@ -271,6 +281,8 @@ mod tests {
         assert_eq!(layer["visible"], serde_json::json!(true));
         assert_eq!(layer["rotation"], serde_json::json!(0.0));
         assert_eq!(layer["has_baseline"], serde_json::json!(false));
+        assert_eq!(layer["baseline_scale"], serde_json::json!(true));
+        assert_eq!(layer["baseline_rotate"], serde_json::json!(true));
         assert!(layer["bounds"]["min_x"].is_number());
         assert!(layer["bounds"]["max_y"].is_number());
 

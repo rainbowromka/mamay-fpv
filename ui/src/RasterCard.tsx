@@ -37,6 +37,9 @@ type RasterCardProps = {
   /** Шаг постановки базисной линии на этом слое (`null` — постановка не идёт). */
   baselineStage: BaselineStage | null;
   onBaselinePlacementChange: (index: number, enabled: boolean) => void;
+  /** Включён ли общий режим привязки на вкладке (по снимку движка). */
+  baselineModeEnabled: boolean;
+  onBaselineOptionsChange: (index: number, scale: boolean, rotate: boolean) => void;
 };
 
 export default function RasterCard({
@@ -55,6 +58,8 @@ export default function RasterCard({
   onOpacityChange,
   baselineStage,
   onBaselinePlacementChange,
+  baselineModeEnabled,
+  onBaselineOptionsChange,
 }: RasterCardProps) {
   const [expanded, setExpanded] = useState(false);
   const centerX = (layer.bounds.min_x + layer.bounds.max_x) * 0.5;
@@ -83,8 +88,10 @@ export default function RasterCard({
       : baselineStage === "point_b"
         ? "Нарисуйте опорную линию: наведите на квадратик первой точки и тяните его, чтобы поправить положение, или кликните вне квадратика по картинке растра — появится вторая точка и линия между центрами квадратиков. Esc — отмена (во время перетаскивания — откат точки)."
         : layer.has_baseline
-          ? "Базисная линия построена: квадратики — её концы на картинке. Она жёстко привязана к растру и движется, поворачивается и масштабируется вместе с ним. Кнопка выше рисует новую линию заново."
-          : "Опорная линия состоит из двух точек на картинке растра, жёстко привязанных к нему. Нажмите «Привязать по двум точкам», чтобы указать первую и вторую точки в окне сцены.";
+          ? baselineModeEnabled
+            ? "Режим привязки включён: тяните в окне сцены любой из двух квадратиков этой линии — вторая точка стоит на месте, а захваченная масштабирует и/или поворачивает растр по галочкам ниже. T — полупрозрачность, Esc — откат жеста или выход из режима."
+            : "Базисная линия построена и жёстко привязана к картинке. Чтобы двигать её точки на сцене, включите общую галочку «Режим привязки» на вкладке «Растры». Кнопка выше рисует новую линию заново."
+          : "Опорная линия состоит из двух точек на картинке растра, жёстко привязанных к нему. Нажмите «Привязать по двум точкам» — общий режим привязки включится автоматически, и вы укажете первую и вторую точки в окне сцены.";
 
   return (
     <li
@@ -228,6 +235,50 @@ export default function RasterCard({
                 {baselineButtonLabel}
               </button>
             </div>
+            {layer.has_baseline && baselineStage === null && (
+              <div className="raster-card-order">
+                <label className="raster-card-check">
+                  <input
+                    type="checkbox"
+                    checked={layer.baseline_scale}
+                    disabled={disabled}
+                    aria-label={`Масштабировать растр «${layer.name}» при привязке`}
+                    onChange={(event) =>
+                      onBaselineOptionsChange(
+                        layer.index,
+                        event.target.checked,
+                        layer.baseline_rotate
+                      )
+                    }
+                  />
+                  <span className="layer-meta">Масштабировать</span>
+                </label>
+                <label className="raster-card-check">
+                  <input
+                    type="checkbox"
+                    checked={layer.baseline_rotate}
+                    disabled={disabled}
+                    aria-label={`Поворачивать растр «${layer.name}» при привязке`}
+                    onChange={(event) =>
+                      onBaselineOptionsChange(
+                        layer.index,
+                        layer.baseline_scale,
+                        event.target.checked
+                      )
+                    }
+                  />
+                  <span className="layer-meta">Поворачивать</span>
+                </label>
+              </div>
+            )}
+            {layer.has_baseline &&
+              baselineStage === null &&
+              !layer.baseline_scale &&
+              !layer.baseline_rotate && (
+                <p className="hint">
+                  Включите масштаб или поворот — при снятых обеих галочках точки линии не двигают растр.
+                </p>
+              )}
             <p className="hint">{baselineHint}</p>
           </div>
           <p className="hint">{hint}</p>

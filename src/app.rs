@@ -12,6 +12,9 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 use crate::baseline::{
     self, BaselinePlacement, HIT_HALF_SIZE_PX, MIN_LINE_LENGTH_PX, PlacementPress,
 };
+use crate::baseline_transform::{
+    BaselineDragSession, BaselinePoint, SquareHitCandidate, pick_square,
+};
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
@@ -87,6 +90,37 @@ fn pointer_ground_point(
     let ray = camera.screen_to_ray(aspect, width as f32, height as f32, cursor.0, cursor.1);
     ray.horizontal_plane_intersection(SURFACE_Z)
         .map(|t| ray.at(t).truncate())
+}
+
+/// Переводит длину в экранных пикселях в метры на плоскости `SURFACE_Z` вблизи
+/// мировой точки `world`: отрезок экрана `px` по диагонали проецируется на
+/// плоскость. Если точка за камерой — безопасный минимум 0.5 м.
+fn screen_length_to_world(
+    camera: &Camera,
+    viewport: (u32, u32),
+    world: glam::Vec2,
+    px: f32,
+) -> f32 {
+    let (vw, vh) = (viewport.0.max(1) as f32, viewport.1.max(1) as f32);
+    let aspect = vw / vh;
+    let Some((sx, sy)) = camera.world_to_screen(aspect, vw, vh, world.extend(SURFACE_Z)) else {
+        return 0.5;
+    };
+    let offset = px * std::f32::consts::FRAC_1_SQRT_2;
+    let ray_a = camera.screen_to_ray(aspect, vw, vh, sx, sy);
+    let ray_b = camera.screen_to_ray(aspect, vw, vh, sx + offset, sy + offset);
+    let (Some(ta), Some(tb)) = (
+        ray_a.horizontal_plane_intersection(SURFACE_Z),
+        ray_b.horizontal_plane_intersection(SURFACE_Z),
+    ) else {
+        return 0.5;
+    };
+    let length = (ray_b.at(tb).truncate() - ray_a.at(ta).truncate()).length();
+    if length.is_finite() && length > 0.0 {
+        length
+    } else {
+        0.5
+    }
 }
 
 /// Формирует текст диагностики для заголовка окна: позиция и направление
@@ -275,6 +309,9 @@ pub struct App {
     raster_edit: Option<RasterEditState>,
     /// Активная постановка базисной линии (хранится только в движке).
     baseline_placement: Option<BaselinePlacement>,
+    /// Активное перетаскивание квадратика базисной линии в общем режиме привязки
+    /// (хранится только в движке; существует только пока зажата кнопка мыши).
+    baseline_drag: Option<BaselineDragSession>,
     /// Вершины оверлея базисных линий, последний раз загруженные в GPU
     /// (`None` — буфер ещё не заполнен или пересоздан после сброса окна).
     baseline_overlay_vertices: Option<Vec<LineVertex>>,
@@ -562,6 +599,7 @@ impl App {
             return Err(PanelError::InvalidLayerIndex { index });
         }
         self.rollback_active_raster_drag();
+        self.rollback_active_baseline_drag();
         self.scene.remove_raster_layer(index);
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
@@ -649,6 +687,43 @@ impl App {
         {
             self.cancel_active_baseline_placement();
         }
+        if let Some(drag) = &self.baseline_drag
+            && !self.scene.is_raster_layer_drawn(drag.layer)
+        {
+            self.rollback_active_baseline_drag();
+        }
+    }
+
+    /// Включает/выключает общий режим привязки по базисным линиям. Режим
+    /// привязки и инструменты редактирования растра взаимоисключающие.
+    fn set_baseline_mode_enabled(&mut self, enabled: bool) -> PanelReply {
+        if enabled {
+            self.rollback_active_raster_drag();
+            self.raster_edit = None;
+            self.selection_state = None;
+        } else {
+            self.rollback_active_baseline_drag();
+        }
+        self.scene.baseline_mode_enabled = enabled;
+        if let Some(window) = &self.window {
+            window.set_cursor(CursorIcon::Default);
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Задаёт галочки «Масштабировать» и «Поворачивать» в карточке слоя. Если
+    /// этот слой сейчас тащится квадратиком, незавершённый жест откатывается.
+    fn set_baseline_options(&mut self, index: usize, scale: bool, rotate: bool) -> PanelReply {
+        if index >= self.scene.raster_layers.len() {
+            return Err(PanelError::InvalidLayerIndex { index });
+        }
+        if self.baseline_drag.as_ref().is_some_and(|drag| drag.layer == index) {
+            self.rollback_active_baseline_drag();
+        }
+        let layer = &mut self.scene.raster_layers[index];
+        layer.baseline_scale = scale;
+        layer.baseline_rotate = rotate;
+        Ok(self.snapshot())
     }
 
     /// Включает/выключает общую видимость растров; индивидуальные флаги
@@ -689,6 +764,10 @@ impl App {
             }
         }
         self.cancel_active_baseline_placement();
+        self.rollback_active_baseline_drag();
+        if index.is_some() {
+            self.scene.baseline_mode_enabled = false;
+        }
         match index {
             None => {
                 self.rollback_active_raster_drag();
@@ -742,11 +821,13 @@ impl App {
         }
         self.cancel_active_baseline_placement();
         self.rollback_active_raster_drag();
+        self.rollback_active_baseline_drag();
         self.raster_edit = None;
         self.selection_state = None;
         match index {
             Some(index) => {
                 self.selected_layer = Some(index);
+                self.scene.baseline_mode_enabled = true;
                 let layer = &mut self.scene.raster_layers[index];
                 self.baseline_placement = Some(BaselinePlacement::start(index, layer));
                 if let Some(window) = &self.window {
@@ -777,23 +858,37 @@ impl App {
 
     /// Обработка клавиши `Esc` в окне сцены: сначала постановка базисной линии
     /// (откат перетаскивания квадратика или выход с восстановлением старой линии),
-    /// затем активный инструмент редактирования растра.
+    /// затем откат перетаскивания в режиме привязки, затем выход из общего режима
+    /// привязки, и в конце — выход из инструмента редактирования растра.
     fn handle_escape(&mut self) {
-        let Some(placement) = &mut self.baseline_placement else {
-            self.exit_raster_edit_mode();
+        if let Some(placement) = &mut self.baseline_placement {
+            let exit = match self.scene.raster_layers.get_mut(placement.layer) {
+                Some(layer) => placement.escape(layer),
+                None => true,
+            };
+            if exit {
+                self.baseline_placement = None;
+                if let Some(window) = &self.window {
+                    window.set_cursor(CursorIcon::Default);
+                }
+            }
+            self.after_scene_mutation();
             return;
-        };
-        let exit = match self.scene.raster_layers.get_mut(placement.layer) {
-            Some(layer) => placement.escape(layer),
-            None => true,
-        };
-        if exit {
-            self.baseline_placement = None;
+        }
+        if self.baseline_drag.is_some() {
+            self.rollback_active_baseline_drag();
             if let Some(window) = &self.window {
                 window.set_cursor(CursorIcon::Default);
             }
+            self.after_scene_mutation();
+            return;
         }
-        self.after_scene_mutation();
+        if self.scene.baseline_mode_enabled {
+            self.scene.baseline_mode_enabled = false;
+            self.after_scene_mutation();
+            return;
+        }
+        self.exit_raster_edit_mode();
     }
 
     /// Левое нажатие в окне сцены при активной постановке базисной линии:
@@ -825,17 +920,9 @@ impl App {
         let a_screen = placement_ref.draft_a().and_then(|a| {
             camera.world_to_screen(aspect, w, h, a.extend(SURFACE_Z))
         });
-        let min_length = a_screen
-            .and_then(|(sx, sy)| {
-                let offset = MIN_LINE_LENGTH_PX * std::f32::consts::FRAC_1_SQRT_2;
-                let ray_a = camera.screen_to_ray(aspect, w, h, sx, sy);
-                let ray_b = camera.screen_to_ray(aspect, w, h, sx + offset, sy + offset);
-                let ta = ray_a.horizontal_plane_intersection(SURFACE_Z)?;
-                let tb = ray_b.horizontal_plane_intersection(SURFACE_Z)?;
-                Some((ray_b.at(tb).truncate() - ray_a.at(ta).truncate()).length())
-            })
-            .filter(|length| length.is_finite() && *length > 0.0)
-            .unwrap_or(0.5);
+        let min_length = placement_ref
+            .draft_a()
+            .map_or(0.5, |a| screen_length_to_world(camera, (vw, vh), a, MIN_LINE_LENGTH_PX));
 
         let result = {
             let placement = self.baseline_placement.as_mut().expect("постановка активна");
@@ -880,23 +967,145 @@ impl App {
         }
     }
 
-    /// Синхронизирует линии и квадратики базисных линий на GPU. Рисуются линии
-    /// всех отображаемых растров с построенной линией, а также квадратик точки A
-    /// текущей постановки (до постановки второй точки). Все вершины лежат на `Z = 0`
-    /// и рисуются линейным пайплайном поверх растров. GPU-запись выполняется
-    /// только при изменении набора вершин.
-    fn sync_baseline_overlay(&mut self) {
-        let mut lines = Vec::new();
-        let mut squares = Vec::new();
+    /// Откатывает незавершённое перетаскивание квадратика в общем режиме
+    /// привязки: слой возвращается к геометрии момента нажатия, GPU обновляется.
+    /// Возвращает `true`, если активное перетаскивание было сброшено.
+    fn rollback_active_baseline_drag(&mut self) -> bool {
+        let Some(drag) = self.baseline_drag.take() else {
+            return false;
+        };
+        if let Some(layer) = self.scene.raster_layers.get_mut(drag.layer) {
+            drag.rollback(layer);
+            let corners = layer.quad_corners();
+            let opacity = layer.effective_opacity(self.scene.raster_opacity_enabled);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.update_raster_geometry(drag.layer, corners, opacity);
+            }
+        }
+        self.sync_selection();
+        true
+    }
+
+    /// Левое нажатие в общем режиме привязки: ищет квадратик под курсором среди
+    /// всех видимых растров с построенной линией (выделение не меняется) и
+    /// начинает жест. Возвращает `true`, если жест начался или клик поглощён.
+    fn begin_baseline_mode_press(&mut self) -> bool {
+        if !self.scene.baseline_mode_enabled || self.baseline_placement.is_some() {
+            return false;
+        }
+        let (Some(cursor_screen), Some(_), Some(renderer)) = (
+            self.cursor_position,
+            self.cursor_ground_point(),
+            self.renderer.as_ref(),
+        ) else {
+            return false;
+        };
+        let camera = renderer.camera();
+        let (vw, vh) = renderer.viewport_size();
+        let (w, h) = (vw.max(1) as f32, vh.max(1) as f32);
+        let aspect = w / h;
+
+        let mut candidates = Vec::new();
         for (index, layer) in self.scene.raster_layers.iter().enumerate() {
             if !self.scene.is_raster_layer_drawn(index) {
                 continue;
             }
             if let Some(baseline) = &layer.baseline {
                 let (a, b) = baseline.world_points(layer);
-                lines.push((a, b));
-                squares.push(a);
-                squares.push(b);
+                if let Some(screen) = camera.world_to_screen(aspect, w, h, a.extend(SURFACE_Z)) {
+                    candidates.push(SquareHitCandidate {
+                        layer: index,
+                        point: BaselinePoint::A,
+                        screen,
+                    });
+                }
+                if let Some(screen) = camera.world_to_screen(aspect, w, h, b.extend(SURFACE_Z)) {
+                    candidates.push(SquareHitCandidate {
+                        layer: index,
+                        point: BaselinePoint::B,
+                        screen,
+                    });
+                }
+            }
+        }
+        let Some((index, point)) =
+            pick_square(&candidates, cursor_screen, HIT_HALF_SIZE_PX)
+        else {
+            return false;
+        };
+        let layer = &self.scene.raster_layers[index];
+        let baseline = layer.baseline.expect("кандидат строится из существующей линии");
+        let (a_world, b_world) = baseline.world_points(layer);
+        let anchor_world = match point {
+            BaselinePoint::A => b_world,
+            BaselinePoint::B => a_world,
+        };
+        let min_length_world =
+            screen_length_to_world(camera, (vw, vh), anchor_world, MIN_LINE_LENGTH_PX);
+        let Some(session) =
+            BaselineDragSession::begin(index, point, &self.scene.raster_layers[index], min_length_world)
+        else {
+            // Обе галочки слоя сняты: жест не начинается и растр не меняется.
+            return false;
+        };
+        self.baseline_drag = Some(session);
+        true
+    }
+
+    /// Перемещение курсора при активном перетаскивании квадратика в режиме
+    /// привязки: обновляет геометрию слоя на GPU без перечтения текстуры.
+    fn update_baseline_mode_drag(&mut self) -> bool {
+        let point = self.cursor_ground_point();
+        let Some(drag) = &mut self.baseline_drag else {
+            return false;
+        };
+        let index = drag.layer;
+        let Some(layer) = self.scene.raster_layers.get_mut(index) else {
+            return false;
+        };
+        if !drag.update(layer, point) {
+            return false;
+        }
+        let corners = layer.quad_corners();
+        let opacity = layer.effective_opacity(self.scene.raster_opacity_enabled);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.update_raster_geometry(index, corners, opacity);
+        }
+        self.sync_selection();
+        true
+    }
+
+    /// Отпускание левой кнопки после перетаскивания квадратика: фиксирует
+    /// положение и отправляет панели свежий снимок (размер и угол в карточке).
+    fn end_baseline_mode_drag(&mut self) -> bool {
+        if self.baseline_drag.is_some() {
+            self.baseline_drag = None;
+            self.after_scene_mutation();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Синхронизирует линии и квадратики базисных линий на GPU. Построенные
+    /// линии рисуются у видимых растров только при включённой общей галочке
+    /// режима привязки; квадратик точки A активной постановки рисуется всегда.
+    /// Все вершины лежат на `Z = 0` поверх растров. GPU-запись выполняется
+    /// только при изменении набора вершин.
+    fn sync_baseline_overlay(&mut self) {
+        let mut lines = Vec::new();
+        let mut squares = Vec::new();
+        if self.scene.baseline_mode_enabled {
+            for (index, layer) in self.scene.raster_layers.iter().enumerate() {
+                if !self.scene.is_raster_layer_drawn(index) {
+                    continue;
+                }
+                if let Some(baseline) = &layer.baseline {
+                    let (a, b) = baseline.world_points(layer);
+                    lines.push((a, b));
+                    squares.push(a);
+                    squares.push(b);
+                }
             }
         }
         if let Some(placement) = &self.baseline_placement
@@ -1035,6 +1244,7 @@ impl App {
             return Ok(self.snapshot());
         };
         self.rollback_active_raster_drag();
+        self.rollback_active_baseline_drag();
         debug_assert!(self.scene.move_raster_layer(index, up));
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.move_raster(index, up), "GPU-слои синхронны документу");
@@ -1099,6 +1309,14 @@ impl App {
             }
             EngineCommand::SetBaselinePlacement { index, reply } => {
                 let result = self.set_baseline_placement(index);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetBaselineModeEnabled { enabled, reply } => {
+                let result = self.set_baseline_mode_enabled(enabled);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetBaselineOptions { index, scale, rotate, reply } => {
+                let result = self.set_baseline_options(index, scale, rotate);
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::MoveRasterLayer { index, up, reply } => {
@@ -1249,6 +1467,7 @@ impl ApplicationHandler<EngineCommand> for App {
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.cancel_active_baseline_placement();
+        self.rollback_active_baseline_drag();
         self.renderer = None;
         self.window = None;
         self.controller = None;
@@ -1290,6 +1509,7 @@ impl ApplicationHandler<EngineCommand> for App {
                 self.controller = None;
                 self.window = None;
                 self.cancel_active_baseline_placement();
+                self.baseline_drag = None;
                 self.grid_step = None;
                 self.grid_anchor = None;
                 self.selection_state = None;
@@ -1304,6 +1524,7 @@ impl ApplicationHandler<EngineCommand> for App {
                         controller.release_all();
                     }
                     self.cancel_raster_drag();
+                    self.rollback_active_baseline_drag();
                     if let Some(placement) = &mut self.baseline_placement {
                         placement.end_drag();
                     }
@@ -1398,12 +1619,13 @@ impl ApplicationHandler<EngineCommand> for App {
                             if self.baseline_placement.is_some() {
                                 window.set_cursor(CursorIcon::Grabbing);
                             }
-                        } else if self.begin_raster_drag() {
+                        } else if self.begin_baseline_mode_press() || self.begin_raster_drag() {
                             window.set_cursor(CursorIcon::Grabbing);
                         }
                     }
                 } else {
                     self.end_baseline_drag();
+                    self.end_baseline_mode_drag();
                     self.end_raster_drag();
                     let cursor = if self.baseline_placement.is_some() {
                         CursorIcon::Crosshair
@@ -1453,6 +1675,10 @@ impl ApplicationHandler<EngineCommand> for App {
                 }
                 if self.baseline_placement.as_ref().is_some_and(BaselinePlacement::is_dragging) {
                     if self.update_baseline_drag() {
+                        window.request_redraw();
+                    }
+                } else if self.baseline_drag.is_some() {
+                    if self.update_baseline_mode_drag() {
                         window.request_redraw();
                     }
                 } else if self.raster_edit.as_ref().is_some_and(RasterEditState::is_dragging) {
@@ -2766,6 +2992,14 @@ mod tests {
         assert_eq!(snapshot.baseline_placement.map(|p| p.layer), Some(0));
         assert_eq!(app.scene.raster_layers[1].baseline, Some(original));
 
+        // Старт постановки автоматически включает общий режим привязки, чтобы готовая линия была видна сразу.
+        app.scene.baseline_mode_enabled = false;
+        let snapshot = run_baseline(&mut app, Some(1)).unwrap();
+        assert!(snapshot.baseline_mode_enabled, "старт постановки включает общий режим привязки");
+        assert!(!snapshot.layers.iter().find(|l| l.index == 1).unwrap().has_baseline);
+        let snapshot = run_baseline(&mut app, None).unwrap();
+        assert!(snapshot.baseline_mode_enabled, "режим привязки остаётся включённым после завершения постановки");
+
         // Обратно включение инструмента Move отменяет постановку на слое 0.
         let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
             kind: RasterEditKind::Rotate,
@@ -2849,5 +3083,124 @@ mod tests {
         let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRastersVisible { visible: false, reply }).unwrap();
         assert_eq!(snapshot.baseline_placement, None);
         assert_eq!(app.scene.raster_layers[0].baseline, Some(original));
+    }
+
+    #[test]
+    fn baseline_mode_command_toggles_snapshot_and_excludes_edit_tools_and_esc_exits() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        assert!(!app.snapshot().baseline_mode_enabled);
+
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Move,
+            index: Some(1),
+            reply,
+        })
+        .unwrap();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetBaselineModeEnabled { enabled: true, reply }).unwrap();
+        assert!(snapshot.baseline_mode_enabled);
+        assert_eq!(snapshot.edit_mode, None, "режим привязки выключает инструмент Move");
+        assert_eq!(snapshot.selected, Some(1));
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Rotate,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+        assert!(!snapshot.baseline_mode_enabled, "включение инструмента выключает режим привязки");
+        assert!(snapshot.edit_mode.is_some());
+
+        run_panel(&mut app, |reply| EngineCommand::SetBaselineModeEnabled { enabled: true, reply }).unwrap();
+        assert!(app.scene.baseline_mode_enabled);
+        app.handle_escape();
+        assert!(!app.scene.baseline_mode_enabled, "Esc вне перетаскивания выключает режим привязки");
+    }
+
+    #[test]
+    fn baseline_options_command_updates_own_layer_and_validates_index() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetBaselineOptions {
+            index: 1,
+            scale: false,
+            rotate: true,
+            reply,
+        })
+        .unwrap();
+        let l0 = snapshot.layers.iter().find(|l| l.index == 0).unwrap();
+        let l1 = snapshot.layers.iter().find(|l| l.index == 1).unwrap();
+        assert!(l0.baseline_scale && l0.baseline_rotate);
+        assert!(!l1.baseline_scale && l1.baseline_rotate);
+        assert!(!app.scene.raster_layers[1].baseline_scale);
+        assert!(app.scene.raster_layers[1].baseline_rotate);
+
+        let err = run_panel(&mut app, |reply| EngineCommand::SetBaselineOptions {
+            index: 9,
+            scale: true,
+            rotate: false,
+            reply,
+        })
+        .unwrap_err();
+        assert_eq!(err, PanelError::InvalidLayerIndex { index: 9 });
+        assert!(!app.scene.raster_layers[1].baseline_scale);
+    }
+
+    #[test]
+    fn active_baseline_drag_rolls_back_on_escape_visibility_and_keeps_anchor_on_opacity_toggle() {
+        use crate::baseline::Baseline;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        app.scene.baseline_mode_enabled = true;
+        for layer in &mut app.scene.raster_layers {
+            layer.bounds = Rect::new(-100.0, -50.0, 100.0, 50.0);
+            layer.baseline = Baseline::from_world(
+                layer,
+                glam::Vec2::new(-40.0, 0.0),
+                glam::Vec2::new(40.0, 0.0),
+                1.0,
+            );
+        }
+        let layer0_before = app.scene.raster_layers[0].clone();
+
+        let session = BaselineDragSession::begin(0, BaselinePoint::B, &app.scene.raster_layers[0], 20.0).unwrap();
+        app.baseline_drag = Some(session);
+        let target = {
+            let layer = &app.scene.raster_layers[0];
+            let (_, b_world) = layer.baseline.unwrap().world_points(layer);
+            b_world + glam::Vec2::new(50.0, 60.0)
+        };
+        app.baseline_drag
+            .as_mut()
+            .unwrap()
+            .update(&mut app.scene.raster_layers[0], Some(target));
+        let anchor = {
+            let layer = &app.scene.raster_layers[0];
+            layer.baseline.unwrap().world_points(layer).0
+        };
+        assert!((anchor - glam::Vec2::new(-40.0, 0.0)).length() < 1e-2);
+
+        app.toggle_raster_opacity();
+        assert!(app.scene.raster_opacity_enabled);
+        assert!(app.baseline_drag.is_some(), "T во время жеста не сбрасывает перетаскивание");
+        let wa_after_t = app.scene.raster_layers[0].baseline.unwrap().world_points(&app.scene.raster_layers[0]).0;
+        assert!((wa_after_t - anchor).length() < 1e-3);
+
+        app.handle_escape();
+        assert!(app.baseline_drag.is_none(), "Esc во время перетаскивания завершает только жест");
+        assert!(app.scene.baseline_mode_enabled, "режим привязки после отката жеста остаётся включён");
+        assert_eq!(app.scene.raster_layers[0], layer0_before);
+
+        // Скрытие целевого слоя сбрасывает жест с откатом, но общий режим привязки не выключает.
+        let mut session = BaselineDragSession::begin(0, BaselinePoint::A, &app.scene.raster_layers[0], 20.0).unwrap();
+        app.scene.raster_layers[0].set_opacity(0.5);
+        session.update(&mut app.scene.raster_layers[0], Some(glam::Vec2::new(200.0, 200.0)));
+        app.baseline_drag = Some(session);
+        run_panel(&mut app, |reply| EngineCommand::SetRasterVisible { index: 0, visible: false, reply }).unwrap();
+        assert!(app.baseline_drag.is_none());
+        assert!(app.scene.baseline_mode_enabled);
+        assert_eq!(app.scene.raster_layers[0].bounds, layer0_before.bounds);
+        assert!((app.scene.raster_layers[0].rotation - layer0_before.rotation).abs() < 1e-6);
     }
 }

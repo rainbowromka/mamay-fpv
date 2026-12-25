@@ -139,6 +139,7 @@ export default function App() {
   const showSurface = snapshot?.show_surface ?? true;
   const showGrid = snapshot?.show_grid ?? true;
   const showRasters = snapshot?.show_rasters ?? true;
+  const baselineModeEnabled = snapshot?.baseline_mode_enabled ?? false;
   const editMode = snapshot?.edit_mode ?? null;
   const baselinePlacement = snapshot?.baseline_placement ?? null;
   const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
@@ -198,6 +199,7 @@ export default function App() {
       {activeTab === "rasters" && (
         <RastersTab
           showRasters={showRasters}
+          baselineModeEnabled={baselineModeEnabled}
           rasterOpacityEnabled={rasterOpacityEnabled}
           layers={layers}
           selected={selected}
@@ -208,6 +210,15 @@ export default function App() {
           actionMessage={actionMessage}
           onShowRastersChange={(visible) =>
             runCommand(() => invoke("set_rasters_visible", { visible }), null)
+          }
+          onBaselineModeEnabledChange={(enabled) =>
+            runCommand(() => invoke("set_baseline_mode_enabled", { enabled }), null)
+          }
+          onBaselineOptionsChange={(index, scale, rotate) =>
+            runCommand(
+              () => invoke("set_baseline_options", { index, scale, rotate }),
+              null
+            )
           }
           onImport={() =>
             runCommand(() => invoke("import_raster"), "Растр импортирован")

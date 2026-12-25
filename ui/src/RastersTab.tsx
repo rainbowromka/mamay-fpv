@@ -8,6 +8,7 @@ import type {
 
 type RastersTabProps = {
   showRasters: boolean;
+  baselineModeEnabled: boolean;
   rasterOpacityEnabled: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
@@ -17,6 +18,8 @@ type RastersTabProps = {
   engineReady: boolean;
   actionMessage: string | null;
   onShowRastersChange: (visible: boolean) => void;
+  onBaselineModeEnabledChange: (enabled: boolean) => void;
+  onBaselineOptionsChange: (index: number, scale: boolean, rotate: boolean) => void;
   onImport: () => void;
   onSelect: (layer: RasterLayerDto) => void;
   onDelete: (index: number) => void;
@@ -30,6 +33,7 @@ type RastersTabProps = {
 
 export default function RastersTab({
   showRasters,
+  baselineModeEnabled,
   rasterOpacityEnabled,
   layers,
   selected,
@@ -39,6 +43,8 @@ export default function RastersTab({
   engineReady,
   actionMessage,
   onShowRastersChange,
+  onBaselineModeEnabledChange,
+  onBaselineOptionsChange,
   onImport,
   onSelect,
   onDelete,
@@ -63,6 +69,23 @@ export default function RastersTab({
       <p className="hint">
         Общая видимость всех растровых слоёв. Снятие галочки скрывает все растры сразу, но сохраняет
         список и их индивидуальные галочки. Сверху в списке — верхний растр на сцене.
+      </p>
+
+      <label className="checkbox-row">
+        <input
+          type="checkbox"
+          checked={baselineModeEnabled}
+          disabled={busy || !engineReady || !showRasters}
+          onChange={(event) => onBaselineModeEnabledChange(event.target.checked)}
+        />
+        <span>Режим привязки</span>
+      </label>
+      <p className="hint">
+        Показывает базисные линии и квадратики у растров с построенной линией. Тяните любой квадратик
+        любого видимого растра: вторая точка стоит на месте, захваченная масштабирует и/или
+        поворачивает растр (галочки в карточке). Выделение растра при этом не меняется. Esc во время
+        перетаскивания откатывает жест, вне перетаскивания — выключает режим. С «Перемещением» и
+        «Поворотом» режим не совместим (включается что-то одно).
       </p>
 
       <label className="checkbox-row">
@@ -122,6 +145,8 @@ export default function RastersTab({
                     : null
                 }
                 onBaselinePlacementChange={onBaselinePlacementChange}
+                baselineModeEnabled={baselineModeEnabled}
+                onBaselineOptionsChange={onBaselineOptionsChange}
               />
             );
           })}

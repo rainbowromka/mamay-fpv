@@ -25,6 +25,14 @@ export type RasterEditModeDto = {
   layer: number;
 };
 
+export type BaselineStage = "point_a" | "point_b";
+
+export type BaselinePlacementDto = {
+  /** Индекс слоя в документе движка, на котором идёт постановка. */
+  layer: number;
+  stage: BaselineStage;
+};
+
 export type RasterLayerDto = {
   /** Индекс слоя в документе движка для команд (рисуется в порядке индексов). */
   index: number;
@@ -35,6 +43,8 @@ export type RasterLayerDto = {
   bounds: RectDto;
   /** Угол поворота в градусах (0…360). */
   rotation: number;
+  /** Построена ли у слоя базисная линия. */
+  has_baseline: boolean;
 };
 
 export type SceneSnapshot = {
@@ -47,6 +57,7 @@ export type SceneSnapshot = {
   layers: RasterLayerDto[];
   selected: number | null;
   edit_mode: RasterEditModeDto | null;
+  baseline_placement: BaselinePlacementDto | null;
 };
 
 export type TabId = "surface" | "rasters" | "statuses";

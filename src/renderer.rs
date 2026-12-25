@@ -138,6 +138,9 @@ pub struct Renderer {
     marker_vertex_count: u32,
     selection_buffer: wgpu::Buffer,
     selection_vertex_count: u32,
+    baseline_buffer: wgpu::Buffer,
+    baseline_vertex_count: u32,
+    baseline_buffer_capacity: usize,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     raster_bind_group_layout: wgpu::BindGroupLayout,
@@ -331,6 +334,14 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let baseline_buffer_capacity = 256;
+        let baseline_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("baseline-overlay-buffer"),
+            size: (std::mem::size_of::<LineVertex>() * baseline_buffer_capacity) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let aspect = config.width.max(1) as f32 / config.height.max(1) as f32;
         Ok(Self {
             surface,
@@ -352,6 +363,9 @@ impl Renderer {
             marker_vertex_count: 0,
             selection_buffer,
             selection_vertex_count: 0,
+            baseline_buffer,
+            baseline_vertex_count: 0,
+            baseline_buffer_capacity,
             uniform_buffer,
             bind_group,
             raster_bind_group_layout,
@@ -462,6 +476,25 @@ impl Renderer {
             }
             None => self.selection_vertex_count = 0,
         }
+    }
+
+    /// Загружает вершины базисных линий и их квадратиков; пустой срез скрывает
+    /// оверлей. При превышении ёмкости буфер пересоздаётся под текущий объём.
+    pub fn set_baseline_lines(&mut self, lines: &[LineVertex]) {
+        if lines.len() > self.baseline_buffer_capacity {
+            self.baseline_buffer_capacity = lines.len().next_power_of_two();
+            self.baseline_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("baseline-overlay-buffer"),
+                size: (std::mem::size_of::<LineVertex>() * self.baseline_buffer_capacity) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !lines.is_empty() {
+            self.queue
+                .write_buffer(&self.baseline_buffer, 0, bytemuck::cast_slice(lines));
+        }
+        self.baseline_vertex_count = lines.len() as u32;
     }
 
     /// Предел размера текстуры GPU; изображения больше уменьшаются (см.
@@ -676,6 +709,10 @@ impl Renderer {
             if self.selection_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.selection_buffer.slice(..));
                 pass.draw(0..self.selection_vertex_count, 0..1);
+            }
+            if self.baseline_vertex_count > 0 {
+                pass.set_vertex_buffer(0, self.baseline_buffer.slice(..));
+                pass.draw(0..self.baseline_vertex_count, 0..1);
             }
             if self.marker_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.marker_buffer.slice(..));

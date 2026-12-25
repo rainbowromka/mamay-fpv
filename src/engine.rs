@@ -54,6 +54,10 @@ pub enum EngineCommand {
     /// этот слой) или выключить активный режим (`index: None`, выбор и позиция
     /// слоя при этом сохраняются).
     SetRasterEditMode { kind: RasterEditKind, index: Option<usize>, reply: ReplySender },
+    /// Начать постановку базисной линии на слое `index` (сбрасывает старую линию
+    /// этого слоя в резерв до завершения или отмены) или отменить текущую
+    /// постановку (`index: None`).
+    SetBaselinePlacement { index: Option<usize>, reply: ReplySender },
     /// Переставить растровый слой документа `index` на одну позицию выше
     /// (`up = true`, ближе к концу `raster_layers` и вверх по списку панели)
     /// или ниже (`up = false`) на сцене с синхронной перестановкой GPU-растра.

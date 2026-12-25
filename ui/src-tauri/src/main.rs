@@ -282,6 +282,20 @@ async fn set_raster_edit_mode(
     .await
 }
 
+/// Начинает постановку базисной линии на слое `index` или отменяет текущую
+/// постановку (`index: null`), возвращая старую линию слоя.
+#[tauri::command]
+async fn set_baseline_placement(
+    state: State<'_, EngineState>,
+    index: Option<usize>,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetBaselinePlacement {
+        index,
+        reply,
+    })
+    .await
+}
+
 /// Переставляет растровый слой документа `index` выше (`up = true`) или ниже
 /// (`up = false`) в порядке наложения на сцене и в списке панели.
 #[tauri::command]
@@ -348,6 +362,7 @@ fn main() {
             set_rasters_visible,
             set_raster_visible,
             set_raster_edit_mode,
+            set_baseline_placement,
             move_raster_layer,
             set_raster_layer_opacity,
             set_raster_opacity_enabled
@@ -510,6 +525,7 @@ mod tests {
                     max_y: 250.0,
                 },
                 rotation: 0.0,
+                has_baseline: false,
             }],
             selected: Some(0),
             show_surface: true,
@@ -517,6 +533,7 @@ mod tests {
             show_rasters: true,
             raster_opacity_enabled: false,
             edit_mode: None,
+            baseline_placement: None,
         }
     }
 
@@ -529,7 +546,9 @@ mod tests {
         assert_eq!(value["raster_opacity_enabled"], json!(false));
         assert_eq!(value["show_rasters"], json!(true));
         assert_eq!(value["edit_mode"], Value::Null);
+        assert_eq!(value["baseline_placement"], Value::Null);
         let layer = &value["layers"][0];
+        assert_eq!(layer["has_baseline"], json!(false));
         assert_eq!(layer["index"], json!(0));
         assert_eq!(layer["name"], json!("орто"));
         assert_eq!(layer["path"], json!("ortho.png"));

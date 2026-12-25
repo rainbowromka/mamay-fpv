@@ -1,5 +1,10 @@
 import RasterCard from "./RasterCard";
-import type { RasterEditKind, RasterEditModeDto, RasterLayerDto } from "./types";
+import type {
+  BaselinePlacementDto,
+  RasterEditKind,
+  RasterEditModeDto,
+  RasterLayerDto,
+} from "./types";
 
 type RastersTabProps = {
   showRasters: boolean;
@@ -7,6 +12,7 @@ type RastersTabProps = {
   layers: RasterLayerDto[];
   selected: number | null;
   editMode: RasterEditModeDto | null;
+  baselinePlacement: BaselinePlacementDto | null;
   busy: boolean;
   engineReady: boolean;
   actionMessage: string | null;
@@ -19,6 +25,7 @@ type RastersTabProps = {
   onMoveOrder: (index: number, up: boolean) => void;
   onRasterOpacityEnabledChange: (enabled: boolean) => void;
   onLayerOpacityChange: (index: number, opacity: number) => void;
+  onBaselinePlacementChange: (index: number, enabled: boolean) => void;
 };
 
 export default function RastersTab({
@@ -27,6 +34,7 @@ export default function RastersTab({
   layers,
   selected,
   editMode,
+  baselinePlacement,
   busy,
   engineReady,
   actionMessage,
@@ -39,6 +47,7 @@ export default function RastersTab({
   onMoveOrder,
   onRasterOpacityEnabledChange,
   onLayerOpacityChange,
+  onBaselinePlacementChange,
 }: RastersTabProps) {
   return (
     <section className="rasters">
@@ -107,6 +116,12 @@ export default function RastersTab({
                 onMoveOrder={onMoveOrder}
                 opacityEnabled={rasterOpacityEnabled}
                 onOpacityChange={onLayerOpacityChange}
+                baselineStage={
+                  baselinePlacement && baselinePlacement.layer === layer.index
+                    ? baselinePlacement.stage
+                    : null
+                }
+                onBaselinePlacementChange={onBaselinePlacementChange}
               />
             );
           })}

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod baseline;
 pub mod camera;
 pub mod engine;
 pub mod mesh;

@@ -140,6 +140,7 @@ export default function App() {
   const showGrid = snapshot?.show_grid ?? true;
   const showRasters = snapshot?.show_rasters ?? true;
   const editMode = snapshot?.edit_mode ?? null;
+  const baselinePlacement = snapshot?.baseline_placement ?? null;
   const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
   const engineReady = state.kind === "running";
 
@@ -201,6 +202,7 @@ export default function App() {
           layers={layers}
           selected={selected}
           editMode={editMode}
+          baselinePlacement={baselinePlacement}
           busy={busy}
           engineReady={engineReady}
           actionMessage={actionMessage}
@@ -247,6 +249,15 @@ export default function App() {
               })
               .catch((error) => setActionMessage(String(error)));
           }}
+          onBaselinePlacementChange={(index, enabled) =>
+            runCommand(
+              () =>
+                invoke("set_baseline_placement", {
+                  index: enabled ? index : null,
+                }),
+              null
+            )
+          }
         />
       )}
 

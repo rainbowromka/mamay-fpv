@@ -11,6 +11,7 @@ use std::sync::mpsc;
 
 use serde::Serialize;
 
+use crate::baseline::BaselineStage;
 use crate::raster::RasterError;
 use crate::raster_edit::RasterEditKind;
 use crate::scene::{Rect, SceneDocument};
@@ -52,6 +53,8 @@ pub struct RasterLayerDto {
     pub bounds: RectDto,
     /// Угол поворота вокруг центра в градусах, приведённый к `0…360`.
     pub rotation: f32,
+    /// Построена ли у слоя базисная линия (квадратики и линия на сцене).
+    pub has_baseline: bool,
 }
 
 /// Активный режим редактирования растра в снимке: какой инструмент включён
@@ -60,6 +63,14 @@ pub struct RasterLayerDto {
 pub struct RasterEditModeDto {
     pub kind: RasterEditKind,
     pub layer: usize,
+}
+
+/// Активная постановка базисной линии в снимке: на каком слое (индекс документа)
+/// и на каком шаге (`"point_a"` или `"point_b"`) находится ввод.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct BaselinePlacementDto {
+    pub layer: usize,
+    pub stage: BaselineStage,
 }
 
 /// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
@@ -77,15 +88,17 @@ pub struct SceneSnapshot {
     pub layers: Vec<RasterLayerDto>,
     pub selected: Option<usize>,
     pub edit_mode: Option<RasterEditModeDto>,
+    pub baseline_placement: Option<BaselinePlacementDto>,
 }
 
 impl SceneSnapshot {
-    /// Строит снимок из документа сцены, выбранного индекса документа и
-    /// активного режима редактирования растра.
+    /// Строит снимок из документа сцены, выбранного индекса документа,
+    /// активного режима редактирования растра и постановки базисной линии.
     pub fn from_document(
         scene: &SceneDocument,
         selected: Option<usize>,
         edit_mode: Option<RasterEditModeDto>,
+        baseline_placement: Option<BaselinePlacementDto>,
     ) -> Self {
         let layers = scene
             .raster_layers
@@ -100,6 +113,7 @@ impl SceneSnapshot {
                 visible: layer.visible,
                 bounds: layer.bounds.into(),
                 rotation: layer.rotation_degrees(),
+                has_baseline: layer.baseline.is_some(),
             })
             .collect();
         Self {
@@ -110,6 +124,7 @@ impl SceneSnapshot {
             layers,
             selected,
             edit_mode,
+            baseline_placement,
         }
     }
 }
@@ -185,7 +200,7 @@ mod tests {
         second.rotation = std::f32::consts::FRAC_PI_2;
         scene.add_raster_layer(second);
 
-        let snapshot = SceneSnapshot::from_document(&scene, Some(0), None);
+        let snapshot = SceneSnapshot::from_document(&scene, Some(0), None, None);
         assert!(snapshot.show_surface);
         assert!(snapshot.show_grid);
         assert!(snapshot.show_rasters);
@@ -205,6 +220,8 @@ mod tests {
         assert!(!snapshot.raster_opacity_enabled, "по умолчанию режим полупрозрачности выключен");
         assert_eq!(snapshot.selected, Some(0));
         assert_eq!(snapshot.edit_mode, None);
+        assert_eq!(snapshot.baseline_placement, None);
+        assert!(!snapshot.layers[0].has_baseline);
         // Границы первого в документе слоя: 2000×1000 вписано в 1000 м по ширине.
         assert!((snapshot.layers[1].bounds.max_x - 500.0).abs() < 1e-3);
         assert!((snapshot.layers[1].bounds.max_y - 250.0).abs() < 1e-3);
@@ -213,7 +230,7 @@ mod tests {
     #[test]
     fn snapshot_of_empty_scene_has_no_layers_and_no_selection() {
         let scene = SceneDocument::new();
-        let snapshot = SceneSnapshot::from_document(&scene, None, None);
+        let snapshot = SceneSnapshot::from_document(&scene, None, None, None);
         assert!(snapshot.layers.is_empty());
         assert_eq!(snapshot.selected, None);
         assert_eq!(snapshot.edit_mode, None);
@@ -229,13 +246,23 @@ mod tests {
             100,
         ));
         let edit_mode = Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 0 });
-        let value = serde_json::to_value(SceneSnapshot::from_document(&scene, Some(0), edit_mode))
-            .expect("снимок сериализуется");
+        let placement = Some(BaselinePlacementDto { layer: 0, stage: BaselineStage::PointB });
+        let value = serde_json::to_value(SceneSnapshot::from_document(
+            &scene,
+            Some(0),
+            edit_mode,
+            placement,
+        ))
+        .expect("снимок сериализуется");
         assert_eq!(value["selected"], serde_json::json!(0));
         assert_eq!(value["show_surface"], serde_json::json!(true));
         assert_eq!(value["show_grid"], serde_json::json!(true));
         assert_eq!(value["show_rasters"], serde_json::json!(true));
         assert_eq!(value["edit_mode"], serde_json::json!({"kind": "move", "layer": 0}));
+        assert_eq!(
+            value["baseline_placement"],
+            serde_json::json!({"layer": 0, "stage": "point_b"})
+        );
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], serde_json::json!(0));
         assert_eq!(layer["name"], serde_json::json!("а"));
@@ -243,11 +270,14 @@ mod tests {
         assert_eq!(layer["opacity"], serde_json::json!(1.0));
         assert_eq!(layer["visible"], serde_json::json!(true));
         assert_eq!(layer["rotation"], serde_json::json!(0.0));
+        assert_eq!(layer["has_baseline"], serde_json::json!(false));
         assert!(layer["bounds"]["min_x"].is_number());
         assert!(layer["bounds"]["max_y"].is_number());
 
-        let idle = serde_json::to_value(SceneSnapshot::from_document(&scene, None, None)).unwrap();
+        let idle = serde_json::to_value(SceneSnapshot::from_document(&scene, None, None, None)).unwrap();
         assert_eq!(idle["edit_mode"], serde_json::Value::Null);
+        assert_eq!(idle["baseline_placement"], serde_json::Value::Null);
+        assert_eq!(serde_json::to_value(BaselineStage::PointA).unwrap(), serde_json::json!("point_a"));
     }
 
     #[test]
@@ -255,7 +285,7 @@ mod tests {
         let mut scene = SceneDocument::new();
         scene.show_surface = false;
         scene.show_grid = false;
-        let snapshot = SceneSnapshot::from_document(&scene, None, None);
+        let snapshot = SceneSnapshot::from_document(&scene, None, None, None);
         assert!(!snapshot.show_surface);
         assert!(!snapshot.show_grid);
         let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
@@ -277,7 +307,7 @@ mod tests {
         scene.show_rasters = false;
         scene.set_raster_layer_visible(0, false);
 
-        let snapshot = SceneSnapshot::from_document(&scene, Some(1), None);
+        let snapshot = SceneSnapshot::from_document(&scene, Some(1), None, None);
         assert!(!snapshot.show_rasters);
         assert!(snapshot.layers[0].visible);
         assert!(!snapshot.layers[1].visible);

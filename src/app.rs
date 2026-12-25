@@ -9,10 +9,15 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
+use crate::baseline::{
+    self, BaselinePlacement, HIT_HALF_SIZE_PX, MIN_LINE_LENGTH_PX, PlacementPress,
+};
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
-use crate::mesh::{axes_lines, selection_outline};
-use crate::panel::{PanelError, PanelReply, RasterEditModeDto, SceneSnapshot};
+use crate::mesh::{LineVertex, axes_lines, selection_outline};
+use crate::panel::{
+    BaselinePlacementDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
+};
 use crate::raster::{self, DecodedImage};
 use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
 use crate::renderer::{RenderError, Renderer};
@@ -268,6 +273,11 @@ pub struct App {
     selection_state: Option<(usize, Rect, f32)>,
     /// Активный режим редактирования растра мышью (хранится только в движке).
     raster_edit: Option<RasterEditState>,
+    /// Активная постановка базисной линии (хранится только в движке).
+    baseline_placement: Option<BaselinePlacement>,
+    /// Вершины оверлея базисных линий, последний раз загруженные в GPU
+    /// (`None` — буфер ещё не заполнен или пересоздан после сброса окна).
+    baseline_overlay_vertices: Option<Vec<LineVertex>>,
     /// Сообщение о последней ошибке импорта растра (показывается в заголовке).
     status_message: Option<String>,
     is_occluded: bool,
@@ -500,7 +510,19 @@ impl App {
             kind: edit.kind,
             layer: edit.layer,
         });
-        SceneSnapshot::from_document(&self.scene, self.selected_layer, edit_mode)
+        let baseline_placement = self
+            .baseline_placement
+            .as_ref()
+            .map(|placement| BaselinePlacementDto {
+                layer: placement.layer,
+                stage: placement.stage(),
+            });
+        SceneSnapshot::from_document(
+            &self.scene,
+            self.selected_layer,
+            edit_mode,
+            baseline_placement,
+        )
     }
 
     /// Импорт растра по команде панели. Без окна сцены — ошибка; отмена
@@ -555,6 +577,14 @@ impl App {
             && !edit.adjust_after_removal(index)
         {
             self.raster_edit = None;
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+        }
+        if let Some(placement) = &mut self.baseline_placement
+            && !placement.adjust_after_removal(index)
+        {
+            self.baseline_placement = None;
             if let Some(window) = &self.window {
                 window.set_cursor(CursorIcon::Default);
             }
@@ -614,6 +644,11 @@ impl App {
             self.rollback_active_raster_drag();
             self.raster_edit = None;
         }
+        if let Some(placement) = &self.baseline_placement
+            && !self.scene.is_raster_layer_drawn(placement.layer)
+        {
+            self.cancel_active_baseline_placement();
+        }
     }
 
     /// Включает/выключает общую видимость растров; индивидуальные флаги
@@ -645,18 +680,21 @@ impl App {
     /// инструмента заменяет предыдущий, выбирает слой и завершает незаконченный
     /// жест (с откатом недоведённого поворота или масштаба). Выключение сохраняет выбор.
     fn set_raster_edit_mode(&mut self, kind: RasterEditKind, index: Option<usize>) -> PanelReply {
+        if let Some(index) = index {
+            if index >= self.scene.raster_layers.len() {
+                return Err(PanelError::InvalidLayerIndex { index });
+            }
+            if !self.scene.is_raster_layer_drawn(index) {
+                return Err(PanelError::LayerNotVisible { index });
+            }
+        }
+        self.cancel_active_baseline_placement();
         match index {
             None => {
                 self.rollback_active_raster_drag();
                 self.raster_edit = None;
             }
             Some(index) => {
-                if index >= self.scene.raster_layers.len() {
-                    return Err(PanelError::InvalidLayerIndex { index });
-                }
-                if !self.scene.is_raster_layer_drawn(index) {
-                    return Err(PanelError::LayerNotVisible { index });
-                }
                 self.rollback_active_raster_drag();
                 self.selected_layer = Some(index);
                 self.raster_edit = Some(RasterEditState::new(kind, index));
@@ -687,6 +725,195 @@ impl App {
                 window.set_cursor(CursorIcon::Default);
             }
             self.after_scene_mutation();
+        }
+    }
+
+    /// Включает постановку базисной линии на слое (`Some(index)`) или отменяет
+    /// текущую постановку (`None`, исходная линия слоя восстанавливается из резерва).
+    /// Постановка и инструменты `raster_edit` взаимоисключающие.
+    fn set_baseline_placement(&mut self, index: Option<usize>) -> PanelReply {
+        if let Some(index) = index {
+            if index >= self.scene.raster_layers.len() {
+                return Err(PanelError::InvalidLayerIndex { index });
+            }
+            if !self.scene.is_raster_layer_drawn(index) {
+                return Err(PanelError::LayerNotVisible { index });
+            }
+        }
+        self.cancel_active_baseline_placement();
+        self.rollback_active_raster_drag();
+        self.raster_edit = None;
+        self.selection_state = None;
+        match index {
+            Some(index) => {
+                self.selected_layer = Some(index);
+                let layer = &mut self.scene.raster_layers[index];
+                self.baseline_placement = Some(BaselinePlacement::start(index, layer));
+                if let Some(window) = &self.window {
+                    window.set_cursor(CursorIcon::Crosshair);
+                }
+            }
+            None => {
+                if let Some(window) = &self.window {
+                    window.set_cursor(CursorIcon::Default);
+                }
+            }
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Отменяет активную постановку без снимка/события панели: возвращает слою
+    /// исходную линию из резерва и сбрасывает курсор в обычный.
+    fn cancel_active_baseline_placement(&mut self) {
+        if let Some(mut placement) = self.baseline_placement.take() {
+            if let Some(layer) = self.scene.raster_layers.get_mut(placement.layer) {
+                placement.cancel(layer);
+            }
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+        }
+    }
+
+    /// Обработка клавиши `Esc` в окне сцены: сначала постановка базисной линии
+    /// (откат перетаскивания квадратика или выход с восстановлением старой линии),
+    /// затем активный инструмент редактирования растра.
+    fn handle_escape(&mut self) {
+        let Some(placement) = &mut self.baseline_placement else {
+            self.exit_raster_edit_mode();
+            return;
+        };
+        let exit = match self.scene.raster_layers.get_mut(placement.layer) {
+            Some(layer) => placement.escape(layer),
+            None => true,
+        };
+        if exit {
+            self.baseline_placement = None;
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+        }
+        self.after_scene_mutation();
+    }
+
+    /// Левое нажатие в окне сцены при активной постановке базисной линии:
+    /// ставит/таскает точку A или ставит точку B. Возвращает `true`, если клик
+    /// поглощён постановкой и не должен идти в другие режимы.
+    fn begin_baseline_press(&mut self) -> bool {
+        let Some(placement) = &self.baseline_placement else {
+            return false;
+        };
+        let index = placement.layer;
+        if !self.scene.is_raster_layer_drawn(index) {
+            return false;
+        }
+        let (Some(cursor_screen), Some(point_world), Some(renderer)) = (
+            self.cursor_position,
+            self.cursor_ground_point(),
+            self.renderer.as_ref(),
+        ) else {
+            // Постановка активна, но курсор не даёт точки на плоскости — клик всё
+            // равно поглощаем, чтобы не переключать выделение или инструменты.
+            return true;
+        };
+
+        let camera = renderer.camera();
+        let (vw, vh) = renderer.viewport_size();
+        let aspect = vw.max(1) as f32 / vh.max(1) as f32;
+        let (w, h) = (vw.max(1) as f32, vh.max(1) as f32);
+        let placement_ref = self.baseline_placement.as_ref().expect("постановка активна");
+        let a_screen = placement_ref.draft_a().and_then(|a| {
+            camera.world_to_screen(aspect, w, h, a.extend(SURFACE_Z))
+        });
+        let min_length = a_screen
+            .and_then(|(sx, sy)| {
+                let offset = MIN_LINE_LENGTH_PX * std::f32::consts::FRAC_1_SQRT_2;
+                let ray_a = camera.screen_to_ray(aspect, w, h, sx, sy);
+                let ray_b = camera.screen_to_ray(aspect, w, h, sx + offset, sy + offset);
+                let ta = ray_a.horizontal_plane_intersection(SURFACE_Z)?;
+                let tb = ray_b.horizontal_plane_intersection(SURFACE_Z)?;
+                Some((ray_b.at(tb).truncate() - ray_a.at(ta).truncate()).length())
+            })
+            .filter(|length| length.is_finite() && *length > 0.0)
+            .unwrap_or(0.5);
+
+        let result = {
+            let placement = self.baseline_placement.as_mut().expect("постановка активна");
+            let layer = &mut self.scene.raster_layers[index];
+            placement.press(
+                PlacementPress {
+                    cursor_screen,
+                    point_world,
+                    a_screen,
+                    hit_half_px: HIT_HALF_SIZE_PX,
+                    min_length,
+                },
+                layer,
+            )
+        };
+
+        if result.finished {
+            self.baseline_placement = None;
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+        }
+        self.after_scene_mutation();
+        true
+    }
+
+    /// Перемещение курсора при зажатой кнопке на квадратике A в постановке линии.
+    fn update_baseline_drag(&mut self) -> bool {
+        let point = self.cursor_ground_point();
+        let Some(placement) = &mut self.baseline_placement else {
+            return false;
+        };
+        let Some(layer) = self.scene.raster_layers.get(placement.layer) else {
+            return false;
+        };
+        placement.update(point, layer)
+    }
+
+    fn end_baseline_drag(&mut self) {
+        if let Some(placement) = &mut self.baseline_placement {
+            placement.end_drag();
+        }
+    }
+
+    /// Синхронизирует линии и квадратики базисных линий на GPU. Рисуются линии
+    /// всех отображаемых растров с построенной линией, а также квадратик точки A
+    /// текущей постановки (до постановки второй точки). Все вершины лежат на `Z = 0`
+    /// и рисуются линейным пайплайном поверх растров. GPU-запись выполняется
+    /// только при изменении набора вершин.
+    fn sync_baseline_overlay(&mut self) {
+        let mut lines = Vec::new();
+        let mut squares = Vec::new();
+        for (index, layer) in self.scene.raster_layers.iter().enumerate() {
+            if !self.scene.is_raster_layer_drawn(index) {
+                continue;
+            }
+            if let Some(baseline) = &layer.baseline {
+                let (a, b) = baseline.world_points(layer);
+                lines.push((a, b));
+                squares.push(a);
+                squares.push(b);
+            }
+        }
+        if let Some(placement) = &self.baseline_placement
+            && self.scene.is_raster_layer_drawn(placement.layer)
+            && let Some(a) = placement.draft_a()
+        {
+            squares.push(a);
+        }
+
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let vertices =
+            baseline::overlay_vertices(&lines, &squares, renderer.camera(), renderer.viewport_size());
+        if self.baseline_overlay_vertices.as_ref() != Some(&vertices) {
+            renderer.set_baseline_lines(&vertices);
+            self.baseline_overlay_vertices = Some(vertices);
         }
     }
 
@@ -820,6 +1047,9 @@ impl App {
         if let Some(edit) = &mut self.raster_edit {
             edit.adjust_after_swap(a, b);
         }
+        if let Some(placement) = &mut self.baseline_placement {
+            placement.adjust_after_swap(a, b);
+        }
         self.sync_selection();
         Ok(self.snapshot())
     }
@@ -865,6 +1095,10 @@ impl App {
             }
             EngineCommand::SetRasterEditMode { kind, index, reply } => {
                 let result = self.set_raster_edit_mode(kind, index);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetBaselinePlacement { index, reply } => {
+                let result = self.set_baseline_placement(index);
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::MoveRasterLayer { index, up, reply } => {
@@ -1014,6 +1248,7 @@ impl ApplicationHandler<EngineCommand> for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.cancel_active_baseline_placement();
         self.renderer = None;
         self.window = None;
         self.controller = None;
@@ -1026,6 +1261,7 @@ impl ApplicationHandler<EngineCommand> for App {
         self.grid_step = None;
         self.grid_anchor = None;
         self.selection_state = None;
+        self.baseline_overlay_vertices = None;
     }
 
     fn window_event(
@@ -1053,10 +1289,12 @@ impl ApplicationHandler<EngineCommand> for App {
                 self.renderer = None;
                 self.controller = None;
                 self.window = None;
+                self.cancel_active_baseline_placement();
                 self.grid_step = None;
                 self.grid_anchor = None;
                 self.selection_state = None;
                 self.raster_edit = None;
+                self.baseline_overlay_vertices = None;
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
@@ -1066,6 +1304,9 @@ impl ApplicationHandler<EngineCommand> for App {
                         controller.release_all();
                     }
                     self.cancel_raster_drag();
+                    if let Some(placement) = &mut self.baseline_placement {
+                        placement.end_drag();
+                    }
                     window.set_cursor_visible(true);
                     window.set_cursor(CursorIcon::Default);
                 }
@@ -1115,7 +1356,7 @@ impl ApplicationHandler<EngineCommand> for App {
                         code if is_opacity_toggle_key(code) && !event.repeat => {
                             self.toggle_raster_opacity();
                         }
-                        KeyCode::Escape => self.exit_raster_edit_mode(),
+                        KeyCode::Escape => self.handle_escape(),
                         _ => {}
                     }
                 }
@@ -1152,12 +1393,24 @@ impl ApplicationHandler<EngineCommand> for App {
                 ..
             } => {
                 if state == ElementState::Pressed {
-                    if self.is_focused && self.begin_raster_drag() {
-                        window.set_cursor(CursorIcon::Grabbing);
+                    if self.is_focused {
+                        if self.begin_baseline_press() {
+                            if self.baseline_placement.is_some() {
+                                window.set_cursor(CursorIcon::Grabbing);
+                            }
+                        } else if self.begin_raster_drag() {
+                            window.set_cursor(CursorIcon::Grabbing);
+                        }
                     }
                 } else {
+                    self.end_baseline_drag();
                     self.end_raster_drag();
-                    window.set_cursor(CursorIcon::Default);
+                    let cursor = if self.baseline_placement.is_some() {
+                        CursorIcon::Crosshair
+                    } else {
+                        CursorIcon::Default
+                    };
+                    window.set_cursor(cursor);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1195,9 +1448,14 @@ impl ApplicationHandler<EngineCommand> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let cursor_y = position.y as f32;
                 self.cursor_position = Some((position.x as f32, cursor_y));
-                if self.is_focused
-                    && self.raster_edit.as_ref().is_some_and(RasterEditState::is_dragging)
-                {
+                if !self.is_focused {
+                    return;
+                }
+                if self.baseline_placement.as_ref().is_some_and(BaselinePlacement::is_dragging) {
+                    if self.update_baseline_drag() {
+                        window.request_redraw();
+                    }
+                } else if self.raster_edit.as_ref().is_some_and(RasterEditState::is_dragging) {
                     let point = self.cursor_ground_point();
                     if self.update_raster_drag(point, cursor_y) {
                         window.request_redraw();
@@ -1217,6 +1475,7 @@ impl ApplicationHandler<EngineCommand> for App {
             WindowEvent::RedrawRequested => {
                 self.sync_grid();
                 self.sync_selection();
+                self.sync_baseline_overlay();
 
                 let Some(renderer) = &mut self.renderer else {
                     return;
@@ -2455,5 +2714,140 @@ mod tests {
         let (text, hit) = diagnostics_text(&camera, &scene, VIEWPORT, None);
         assert!(text.contains("указатель: мимо"));
         assert_eq!(hit, None);
+    }
+
+    fn run_baseline(app: &mut App, index: Option<usize>) -> PanelReply {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_panel_command(EngineCommand::SetBaselinePlacement { index, reply: tx });
+        rx.recv().expect("ответ на команду постановки линии")
+    }
+
+    #[test]
+    fn baseline_placement_command_toggles_restores_backup_and_excludes_edit_tools() {
+        use crate::baseline::{Baseline, BaselineStage};
+        use crate::panel::BaselinePlacementDto;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        let original = Baseline::from_world(
+            &app.scene.raster_layers[1],
+            glam::Vec2::new(-20.0, 0.0),
+            glam::Vec2::new(20.0, 0.0),
+            1.0,
+        )
+        .unwrap();
+        app.scene.raster_layers[1].baseline = Some(original);
+
+        // Включение инструмента и затем постановки: режимы взаимоисключающие.
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Move,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+        let snapshot = run_baseline(&mut app, Some(1)).unwrap();
+        assert_eq!(snapshot.edit_mode, None, "постановка выключает инструмент редактирования");
+        assert_eq!(snapshot.selected, Some(1));
+        assert_eq!(
+            snapshot.baseline_placement,
+            Some(BaselinePlacementDto { layer: 1, stage: BaselineStage::PointA })
+        );
+        assert!(!snapshot.layers.iter().find(|l| l.index == 1).unwrap().has_baseline);
+
+        // Отмена постановки командой с index=None возвращает старую линию слоя 1.
+        let snapshot = run_baseline(&mut app, None).unwrap();
+        assert_eq!(snapshot.baseline_placement, None);
+        assert!(snapshot.layers.iter().find(|l| l.index == 1).unwrap().has_baseline);
+        assert_eq!(app.scene.raster_layers[1].baseline, Some(original));
+
+        // Старт новой постановки на слое 1 и переключение на слой 0: первая отменяется с откатом.
+        run_baseline(&mut app, Some(1)).unwrap();
+        let snapshot = run_baseline(&mut app, Some(0)).unwrap();
+        assert_eq!(snapshot.baseline_placement.map(|p| p.layer), Some(0));
+        assert_eq!(app.scene.raster_layers[1].baseline, Some(original));
+
+        // Обратно включение инструмента Move отменяет постановку на слое 0.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Rotate,
+            index: Some(0),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(snapshot.baseline_placement, None);
+        assert_eq!(snapshot.edit_mode.map(|m| m.layer), Some(0));
+
+        // Ошибочные команды не трогают текущее состояние.
+        assert_eq!(
+            run_baseline(&mut app, Some(99)),
+            Err(PanelError::InvalidLayerIndex { index: 99 })
+        );
+        assert_eq!(snapshot.baseline_placement, None);
+    }
+
+    #[test]
+    fn baseline_placement_handles_visibility_removal_and_reorder() {
+        use crate::baseline::{Baseline, BaselineStage};
+        use crate::panel::BaselinePlacementDto;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б", "в"]);
+
+        // Скрытый слой нельзя поставить на постановку.
+        run_panel(&mut app, |reply| EngineCommand::SetRasterVisible {
+            index: 1,
+            visible: false,
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            run_baseline(&mut app, Some(1)),
+            Err(PanelError::LayerNotVisible { index: 1 })
+        );
+
+        // Запускаем постановку на видимом слое 2, скрываем его — постановка сбрасывается.
+        run_baseline(&mut app, Some(2)).unwrap();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterVisible {
+            index: 2,
+            visible: false,
+            reply,
+        })
+        .unwrap();
+        assert_eq!(snapshot.baseline_placement, None);
+
+        // Перестановка слоёв ведёт постановку за тем же самым слоем.
+        run_panel(&mut app, |reply| EngineCommand::SetRasterVisible {
+            index: 1,
+            visible: true,
+            reply,
+        })
+        .unwrap();
+        run_baseline(&mut app, Some(1)).unwrap();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer {
+            index: 1,
+            up: true,
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            snapshot.baseline_placement,
+            Some(BaselinePlacementDto { layer: 2, stage: BaselineStage::PointA })
+        );
+
+        // Удаление слоя ниже цели сдвигает индекс цели вниз на 1, удаление самой цели закрывает постановку.
+        run_panel(&mut app, |reply| EngineCommand::DeleteRaster { index: 0, reply }).unwrap();
+        assert_eq!(app.baseline_placement.as_ref().map(|p| p.layer), Some(1));
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::DeleteRaster { index: 1, reply }).unwrap();
+        assert_eq!(snapshot.baseline_placement, None);
+
+        // Общая галочка видимости растров тоже сбрасывает постановку и восстанавливает резерв.
+        assert!(app.scene.set_raster_layer_visible(0, true));
+        let layer0 = &mut app.scene.raster_layers[0];
+        let original = Baseline::from_world(layer0, glam::Vec2::new(-10.0, 0.0), glam::Vec2::new(10.0, 0.0), 1.0).unwrap();
+        app.scene.raster_layers[0].baseline = Some(original);
+        run_baseline(&mut app, Some(0)).unwrap();
+        assert_eq!(app.scene.raster_layers[0].baseline, None);
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRastersVisible { visible: false, reply }).unwrap();
+        assert_eq!(snapshot.baseline_placement, None);
+        assert_eq!(app.scene.raster_layers[0].baseline, Some(original));
     }
 }

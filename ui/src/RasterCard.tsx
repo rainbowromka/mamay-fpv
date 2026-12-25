@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { RasterEditKind, RasterLayerDto } from "./types";
+import type { BaselineStage, RasterEditKind, RasterLayerDto } from "./types";
 
 function layerSize(layer: RasterLayerDto): string {
   const width = Math.round(layer.bounds.max_x - layer.bounds.min_x);
@@ -34,6 +34,9 @@ type RasterCardProps = {
   /** Включён ли общий режим полупрозрачности (по снимку движка). */
   opacityEnabled: boolean;
   onOpacityChange: (index: number, opacity: number) => void;
+  /** Шаг постановки базисной линии на этом слое (`null` — постановка не идёт). */
+  baselineStage: BaselineStage | null;
+  onBaselinePlacementChange: (index: number, enabled: boolean) => void;
 };
 
 export default function RasterCard({
@@ -50,6 +53,8 @@ export default function RasterCard({
   onMoveOrder,
   opacityEnabled,
   onOpacityChange,
+  baselineStage,
+  onBaselinePlacementChange,
 }: RasterCardProps) {
   const [expanded, setExpanded] = useState(false);
   const centerX = (layer.bounds.min_x + layer.bounds.max_x) * 0.5;
@@ -64,6 +69,22 @@ export default function RasterCard({
         : activeKind === "scale"
           ? "Масштаб: зажмите левую кнопку на картинке и тяните вверх (увеличение) или вниз (уменьшение); вся высота окна — 50% размера. Отпускание фиксирует размер, Esc откатывает жест и выходит."
           : "Инструменты работают в окне сцены левой кнопкой мыши за картинку растра и недоступны, когда растр или общий слой растров скрыт.";
+
+  const baselineButtonLabel =
+    baselineStage !== null
+      ? "Отменить рисование линии"
+      : layer.has_baseline
+        ? "Нарисовать новую базисную линию"
+        : "Привязать по двум точкам";
+
+  const baselineHint =
+    baselineStage === "point_a"
+      ? "Нарисуйте опорную линию: кликните левой кнопкой по картинке этого растра в окне сцены — это будет первая точка. Пока держите кнопку, квадратик можно двигать. Esc — отмена."
+      : baselineStage === "point_b"
+        ? "Нарисуйте опорную линию: наведите на квадратик первой точки и тяните его, чтобы поправить положение, или кликните вне квадратика по картинке растра — появится вторая точка и линия между центрами квадратиков. Esc — отмена (во время перетаскивания — откат точки)."
+        : layer.has_baseline
+          ? "Базисная линия построена: квадратики — её концы на картинке. Она жёстко привязана к растру и движется, поворачивается и масштабируется вместе с ним. Кнопка выше рисует новую линию заново."
+          : "Опорная линия состоит из двух точек на картинке растра, жёстко привязанных к нему. Нажмите «Привязать по двум точкам», чтобы указать первую и вторую точки в окне сцены.";
 
   return (
     <li
@@ -195,6 +216,19 @@ export default function RasterCard({
               . Ползунок включает режим автоматически. Клавиша T в окне сцены переключает режим без
               сброса прозрачности (удобно для совмещения контуров при перемещении).
             </p>
+          </div>
+          <div className="raster-opacity">
+            <div className="raster-card-actions" style={{ marginTop: 0 }}>
+              <button
+                type="button"
+                className={baselineStage !== null ? "button button-active" : "button"}
+                disabled={baselineStage !== null ? disabled : toolsDisabled}
+                onClick={() => onBaselinePlacementChange(layer.index, baselineStage === null)}
+              >
+                {baselineButtonLabel}
+              </button>
+            </div>
+            <p className="hint">{baselineHint}</p>
           </div>
           <p className="hint">{hint}</p>
         </div>

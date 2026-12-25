@@ -6,6 +6,7 @@
 use glam::{Vec2, Vec3};
 use std::path::PathBuf;
 
+use crate::baseline::Baseline;
 use crate::mesh::{LineVertex, Vertex};
 
 /// Половина границы сцены по X и Y в метрах: сцена занимает `-2000…2000` м
@@ -115,6 +116,9 @@ pub struct RasterLayer {
     /// — против часовой стрелки при взгляде сверху. Может накапливаться без
     /// ограничения диапазона.
     pub rotation: f32,
+    /// Построенная базисная линия: две точки в долях полуразмера слоя,
+    /// жёстко привязанные к картинке (`None`, пока линия не построена).
+    pub baseline: Option<Baseline>,
 }
 
 impl RasterLayer {
@@ -131,6 +135,7 @@ impl RasterLayer {
             opacity: 1.0,
             visible: true,
             rotation: 0.0,
+            baseline: None,
         }
     }
 

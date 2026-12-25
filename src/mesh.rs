@@ -15,7 +15,7 @@ pub struct Vertex {
 /// прозрачность; смешивание включено в пайплайне линий). Поля — массивы,
 /// чтобы структура не содержала выравнивающего паддинга (требование Pod).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LineVertex {
     pub position: [f32; 3],
     pub color: [f32; 4],

@@ -322,6 +322,15 @@ async fn set_baseline_options(
     .await
 }
 
+/// Включает или выключает групповой сдвиг всех растров разом.
+#[tauri::command]
+async fn set_group_move_enabled(
+    state: State<'_, EngineState>,
+    enabled: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetGroupMoveEnabled { enabled, reply }).await
+}
+
 /// Переставляет растровый слой документа `index` выше (`up = true`) или ниже
 /// (`up = false`) в порядке наложения на сцене и в списке панели.
 #[tauri::command]
@@ -391,6 +400,7 @@ fn main() {
             set_baseline_placement,
             set_baseline_mode_enabled,
             set_baseline_options,
+            set_group_move_enabled,
             move_raster_layer,
             set_raster_layer_opacity,
             set_raster_opacity_enabled
@@ -562,6 +572,7 @@ mod tests {
             show_grid: true,
             show_rasters: true,
             baseline_mode_enabled: false,
+            group_move_enabled: false,
             raster_opacity_enabled: false,
             edit_mode: None,
             baseline_placement: None,
@@ -577,6 +588,7 @@ mod tests {
         assert_eq!(value["raster_opacity_enabled"], json!(false));
         assert_eq!(value["show_rasters"], json!(true));
         assert_eq!(value["baseline_mode_enabled"], json!(false));
+        assert_eq!(value["group_move_enabled"], json!(false));
         assert_eq!(value["edit_mode"], Value::Null);
         assert_eq!(value["baseline_placement"], Value::Null);
         let layer = &value["layers"][0];
@@ -599,6 +611,11 @@ mod tests {
         });
         let value = scene_event_payload(&active);
         assert_eq!(value["edit_mode"], json!({"kind": "move", "layer": 1}));
+
+        let mut group_move = test_snapshot();
+        group_move.group_move_enabled = true;
+        let value = scene_event_payload(&group_move);
+        assert_eq!(value["group_move_enabled"], json!(true));
     }
 
     #[test]

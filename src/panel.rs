@@ -86,6 +86,8 @@ pub struct SceneSnapshot {
     pub show_rasters: bool,
     /// Включён ли общий режим привязки по базисным линиям (общая галочка вкладки «Растры»).
     pub baseline_mode_enabled: bool,
+    /// Включён ли режим группового сдвига всех растров разом.
+    pub group_move_enabled: bool,
     /// Включён ли режим полупрозрачности (при выключенном все растры 100% непрозрачны).
     pub raster_opacity_enabled: bool,
     /// Слои от верхнего на сцене к нижнему: верхний на сцене (рисуемый последним
@@ -129,6 +131,7 @@ impl SceneSnapshot {
             show_grid: scene.show_grid,
             show_rasters: scene.show_rasters,
             baseline_mode_enabled: scene.baseline_mode_enabled,
+            group_move_enabled: scene.group_move_enabled,
             raster_opacity_enabled: scene.raster_opacity_enabled,
             layers,
             selected,
@@ -268,6 +271,7 @@ mod tests {
         assert_eq!(value["show_grid"], serde_json::json!(true));
         assert_eq!(value["show_rasters"], serde_json::json!(true));
         assert_eq!(value["baseline_mode_enabled"], serde_json::json!(false));
+        assert_eq!(value["group_move_enabled"], serde_json::json!(false));
         assert_eq!(value["edit_mode"], serde_json::json!({"kind": "move", "layer": 0}));
         assert_eq!(
             value["baseline_placement"],
@@ -289,6 +293,17 @@ mod tests {
         let idle = serde_json::to_value(SceneSnapshot::from_document(&scene, None, None, None)).unwrap();
         assert_eq!(idle["edit_mode"], serde_json::Value::Null);
         assert_eq!(idle["baseline_placement"], serde_json::Value::Null);
+
+        let mut group_scene = scene.clone();
+        group_scene.group_move_enabled = true;
+        let group_value = serde_json::to_value(SceneSnapshot::from_document(
+            &group_scene,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(group_value["group_move_enabled"], serde_json::json!(true));
         assert_eq!(serde_json::to_value(BaselineStage::PointA).unwrap(), serde_json::json!("point_a"));
     }
 

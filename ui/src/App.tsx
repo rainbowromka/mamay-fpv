@@ -140,6 +140,7 @@ export default function App() {
   const showGrid = snapshot?.show_grid ?? true;
   const showRasters = snapshot?.show_rasters ?? true;
   const baselineModeEnabled = snapshot?.baseline_mode_enabled ?? false;
+  const groupMoveEnabled = snapshot?.group_move_enabled ?? false;
   const editMode = snapshot?.edit_mode ?? null;
   const baselinePlacement = snapshot?.baseline_placement ?? null;
   const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
@@ -200,6 +201,7 @@ export default function App() {
         <RastersTab
           showRasters={showRasters}
           baselineModeEnabled={baselineModeEnabled}
+          groupMoveEnabled={groupMoveEnabled}
           rasterOpacityEnabled={rasterOpacityEnabled}
           layers={layers}
           selected={selected}
@@ -213,6 +215,9 @@ export default function App() {
           }
           onBaselineModeEnabledChange={(enabled) =>
             runCommand(() => invoke("set_baseline_mode_enabled", { enabled }), null)
+          }
+          onGroupMoveEnabledChange={(enabled) =>
+            runCommand(() => invoke("set_group_move_enabled", { enabled }), null)
           }
           onBaselineOptionsChange={(index, scale, rotate) =>
             runCommand(

@@ -3,6 +3,7 @@ pub mod baseline;
 pub mod baseline_transform;
 pub mod camera;
 pub mod engine;
+pub mod group_transform;
 pub mod mesh;
 pub mod panel;
 pub mod picking;

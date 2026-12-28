@@ -17,6 +17,7 @@ use crate::baseline_transform::{
 };
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
+use crate::group_transform::GroupMoveDrag;
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
 use crate::panel::{
     BaselinePlacementDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
@@ -312,6 +313,9 @@ pub struct App {
     /// Активное перетаскивание квадратика базисной линии в общем режиме привязки
     /// (хранится только в движке; существует только пока зажата кнопка мыши).
     baseline_drag: Option<BaselineDragSession>,
+    /// Активный жест группового сдвига всех растров разом (хранится только в
+    /// движке и существует, пока зажата ЛКМ в режиме `group_move_enabled`).
+    group_move_drag: Option<GroupMoveDrag>,
     /// Вершины оверлея базисных линий, последний раз загруженные в GPU
     /// (`None` — буфер ещё не заполнен или пересоздан после сброса окна).
     baseline_overlay_vertices: Option<Vec<LineVertex>>,
@@ -600,6 +604,7 @@ impl App {
         }
         self.rollback_active_raster_drag();
         self.rollback_active_baseline_drag();
+        self.rollback_group_move_drag();
         self.scene.remove_raster_layer(index);
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
@@ -700,11 +705,35 @@ impl App {
         if enabled {
             self.rollback_active_raster_drag();
             self.raster_edit = None;
+            self.rollback_group_move_drag();
+            self.scene.group_move_enabled = false;
             self.selection_state = None;
         } else {
             self.rollback_active_baseline_drag();
         }
         self.scene.baseline_mode_enabled = enabled;
+        if let Some(window) = &self.window {
+            window.set_cursor(CursorIcon::Default);
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Включает/выключает групповой сдвиг всех растров разом. При включении
+    /// откатывает и выключает остальные режимы мыши (режим привязки, инструменты
+    /// редактирования слоя и постановку базисной линии). При выключении через
+    /// панель откатывает незавершённый жест, если он был активен.
+    fn set_group_move_enabled(&mut self, enabled: bool) -> PanelReply {
+        if enabled {
+            self.cancel_active_baseline_placement();
+            self.rollback_active_raster_drag();
+            self.raster_edit = None;
+            self.rollback_active_baseline_drag();
+            self.scene.baseline_mode_enabled = false;
+            self.selection_state = None;
+        } else {
+            self.rollback_group_move_drag();
+        }
+        self.scene.group_move_enabled = enabled;
         if let Some(window) = &self.window {
             window.set_cursor(CursorIcon::Default);
         }
@@ -765,8 +794,10 @@ impl App {
         }
         self.cancel_active_baseline_placement();
         self.rollback_active_baseline_drag();
+        self.rollback_group_move_drag();
         if index.is_some() {
             self.scene.baseline_mode_enabled = false;
+            self.scene.group_move_enabled = false;
         }
         match index {
             None => {
@@ -822,6 +853,8 @@ impl App {
         self.cancel_active_baseline_placement();
         self.rollback_active_raster_drag();
         self.rollback_active_baseline_drag();
+        self.rollback_group_move_drag();
+        self.scene.group_move_enabled = false;
         self.raster_edit = None;
         self.selection_state = None;
         match index {
@@ -859,7 +892,8 @@ impl App {
     /// Обработка клавиши `Esc` в окне сцены: сначала постановка базисной линии
     /// (откат перетаскивания квадратика или выход с восстановлением старой линии),
     /// затем откат перетаскивания в режиме привязки, затем выход из общего режима
-    /// привязки, и в конце — выход из инструмента редактирования растра.
+    /// привязки, откат группового сдвига в жесте или выход из группового режима,
+    /// и в конце — выход из инструмента редактирования растра.
     fn handle_escape(&mut self) {
         if let Some(placement) = &mut self.baseline_placement {
             let exit = match self.scene.raster_layers.get_mut(placement.layer) {
@@ -885,6 +919,22 @@ impl App {
         }
         if self.scene.baseline_mode_enabled {
             self.scene.baseline_mode_enabled = false;
+            self.after_scene_mutation();
+            return;
+        }
+        if self.group_move_drag.is_some() {
+            self.rollback_group_move_drag();
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+            self.after_scene_mutation();
+            return;
+        }
+        if self.scene.group_move_enabled {
+            self.scene.group_move_enabled = false;
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
             self.after_scene_mutation();
             return;
         }
@@ -1230,6 +1280,70 @@ impl App {
         was_dragging
     }
 
+    /// Обновляет вершины всех растров на GPU и рамку выделения после группового сдвига.
+    fn sync_all_rasters_geometry(&mut self) {
+        let opacity_enabled = self.scene.raster_opacity_enabled;
+        if let Some(renderer) = &mut self.renderer {
+            for (index, layer) in self.scene.raster_layers.iter().enumerate() {
+                renderer.update_raster_geometry(
+                    index,
+                    layer.quad_corners(),
+                    layer.effective_opacity(opacity_enabled),
+                );
+            }
+        }
+        self.sync_selection();
+    }
+
+    /// Левое нажатие в режиме группового сдвига: захват работает от любой точки
+    /// плоскости `SURFACE_Z`, попадание в картинку растра не требуется.
+    fn begin_group_move_press(&mut self) -> bool {
+        if !self.scene.group_move_enabled {
+            return false;
+        }
+        let Some(point) = self.cursor_ground_point() else {
+            return false;
+        };
+        self.group_move_drag = Some(GroupMoveDrag::begin(point, &self.scene.raster_layers));
+        true
+    }
+
+    /// Обновляет групповой жест по текущей точке курсора на плоскости `Z = 0`.
+    fn update_group_move_drag(&mut self) -> bool {
+        if self.group_move_drag.is_none() {
+            return false;
+        }
+        let point = self.cursor_ground_point();
+        let changed = {
+            let drag = self.group_move_drag.as_mut().expect("активность жеста проверена");
+            drag.update(&mut self.scene.raster_layers, point)
+        };
+        if changed {
+            self.sync_all_rasters_geometry();
+        }
+        changed
+    }
+
+    /// Отпускание левой кнопки фиксирует групповой сдвиг и сообщает панель свежий снимок.
+    fn end_group_move_drag(&mut self) -> bool {
+        if self.group_move_drag.take().is_some() {
+            self.after_scene_mutation();
+            return true;
+        }
+        false
+    }
+
+    /// Откатывает активный групповой жест к центрам на момент нажатия кнопки мыши,
+    /// не выключая сам режим. Возвращает `true`, если жест был активен.
+    fn rollback_group_move_drag(&mut self) -> bool {
+        let Some(drag) = self.group_move_drag.take() else {
+            return false;
+        };
+        drag.rollback(&mut self.scene.raster_layers);
+        self.sync_all_rasters_geometry();
+        true
+    }
+
     /// Переставляет слой документа `index` на одну позицию выше (`up = true`)
     /// или ниже на сцене с синхронной перестановкой GPU-элемента. Выбор и
     /// цель активного режима редактирования остаются на том же слое; флаги
@@ -1245,6 +1359,7 @@ impl App {
         };
         self.rollback_active_raster_drag();
         self.rollback_active_baseline_drag();
+        self.rollback_group_move_drag();
         debug_assert!(self.scene.move_raster_layer(index, up));
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.move_raster(index, up), "GPU-слои синхронны документу");
@@ -1317,6 +1432,10 @@ impl App {
             }
             EngineCommand::SetBaselineOptions { index, scale, rotate, reply } => {
                 let result = self.set_baseline_options(index, scale, rotate);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetGroupMoveEnabled { enabled, reply } => {
+                let result = self.set_group_move_enabled(enabled);
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::MoveRasterLayer { index, up, reply } => {
@@ -1468,6 +1587,7 @@ impl ApplicationHandler<EngineCommand> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.cancel_active_baseline_placement();
         self.rollback_active_baseline_drag();
+        self.rollback_group_move_drag();
         self.renderer = None;
         self.window = None;
         self.controller = None;
@@ -1475,6 +1595,7 @@ impl ApplicationHandler<EngineCommand> for App {
         self.is_occluded = false;
         self.is_focused = false;
         self.raster_edit = None;
+        self.group_move_drag = None;
         // GPU-буферы пересоздадутся при возобновлении: сетку и рамку выбора
         // нужно загрузить заново.
         self.grid_step = None;
@@ -1510,6 +1631,7 @@ impl ApplicationHandler<EngineCommand> for App {
                 self.window = None;
                 self.cancel_active_baseline_placement();
                 self.baseline_drag = None;
+                self.group_move_drag = None;
                 self.grid_step = None;
                 self.grid_anchor = None;
                 self.selection_state = None;
@@ -1525,6 +1647,9 @@ impl ApplicationHandler<EngineCommand> for App {
                     }
                     self.cancel_raster_drag();
                     self.rollback_active_baseline_drag();
+                    if self.rollback_group_move_drag() {
+                        self.after_scene_mutation();
+                    }
                     if let Some(placement) = &mut self.baseline_placement {
                         placement.end_drag();
                     }
@@ -1619,7 +1744,10 @@ impl ApplicationHandler<EngineCommand> for App {
                             if self.baseline_placement.is_some() {
                                 window.set_cursor(CursorIcon::Grabbing);
                             }
-                        } else if self.begin_baseline_mode_press() || self.begin_raster_drag() {
+                        } else if self.begin_group_move_press()
+                            || self.begin_baseline_mode_press()
+                            || self.begin_raster_drag()
+                        {
                             window.set_cursor(CursorIcon::Grabbing);
                         }
                     }
@@ -1627,6 +1755,7 @@ impl ApplicationHandler<EngineCommand> for App {
                     self.end_baseline_drag();
                     self.end_baseline_mode_drag();
                     self.end_raster_drag();
+                    self.end_group_move_drag();
                     let cursor = if self.baseline_placement.is_some() {
                         CursorIcon::Crosshair
                     } else {
@@ -1679,6 +1808,10 @@ impl ApplicationHandler<EngineCommand> for App {
                     }
                 } else if self.baseline_drag.is_some() {
                     if self.update_baseline_mode_drag() {
+                        window.request_redraw();
+                    }
+                } else if self.group_move_drag.is_some() {
+                    if self.update_group_move_drag() {
                         window.request_redraw();
                     }
                 } else if self.raster_edit.as_ref().is_some_and(RasterEditState::is_dragging) {
@@ -3202,5 +3335,146 @@ mod tests {
         assert!(app.scene.baseline_mode_enabled);
         assert_eq!(app.scene.raster_layers[0].bounds, layer0_before.bounds);
         assert!((app.scene.raster_layers[0].rotation - layer0_before.rotation).abs() < 1e-6);
+    }
+
+    #[test]
+    fn group_move_command_toggles_snapshot_and_excludes_other_modes() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        assert!(!app.snapshot().group_move_enabled);
+
+        run_panel(&mut app, |reply| EngineCommand::SetBaselineModeEnabled { enabled: true, reply }).unwrap();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+        assert!(snapshot.group_move_enabled);
+        assert!(!snapshot.baseline_mode_enabled, "групповой сдвиг выключает режим привязки");
+
+        run_panel(&mut app, |reply| EngineCommand::SetBaselineModeEnabled { enabled: true, reply }).unwrap();
+        assert!(!app.snapshot().group_move_enabled, "режим привязки выключает групповой сдвиг");
+
+        run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode {
+            kind: RasterEditKind::Move,
+            index: Some(1),
+            reply,
+        })
+        .unwrap();
+        assert!(!snapshot.group_move_enabled, "инструмент Move выключает групповой сдвиг");
+        assert_eq!(snapshot.edit_mode.map(|m| m.layer), Some(1));
+
+        run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetBaselinePlacement { index: Some(0), reply }).unwrap();
+        assert!(!snapshot.group_move_enabled, "постановка линии выключает групповой сдвиг");
+        assert!(snapshot.baseline_placement.is_some());
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+        assert!(snapshot.group_move_enabled);
+        assert_eq!(snapshot.baseline_placement, None, "групповой сдвиг отменяет постановку линии");
+        assert!(!app.scene.baseline_mode_enabled);
+
+        assert!(!app.begin_group_move_press(), "без окна сцены/камеры жест не начинается");
+        app.group_move_drag = Some(GroupMoveDrag::begin(glam::Vec2::ZERO, &app.scene.raster_layers));
+        app.handle_escape();
+        assert!(app.group_move_drag.is_none(), "Esc в жесте откатывает только жест");
+        assert!(app.scene.group_move_enabled, "режим после отката жеста остаётся включён");
+
+        app.handle_escape();
+        assert!(!app.scene.group_move_enabled, "Esc вне жеста выключает групповой сдвиг");
+        assert!(!app.snapshot().group_move_enabled);
+    }
+
+    #[test]
+    fn group_move_moves_all_layers_including_hidden_and_rolls_back_without_losing_mode() {
+        use crate::baseline::Baseline;
+        use glam::Vec2;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б", "в"]);
+        for (i, layer) in app.scene.raster_layers.iter_mut().enumerate() {
+            let offset = i as f32 * 400.0;
+            layer.bounds = Rect::new(offset - 100.0, -50.0, offset + 100.0, 50.0);
+            layer.rotation = 0.2 * i as f32;
+            layer.baseline = Baseline::from_world(layer, Vec2::new(offset - 50.0, 0.0), Vec2::new(offset + 50.0, 0.0), 1.0);
+        }
+        run_panel(&mut app, |reply| EngineCommand::SetRasterVisible { index: 1, visible: false, reply }).unwrap();
+        run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+
+        run_panel(&mut app, |reply| EngineCommand::SetRasterVisible { index: 2, visible: false, reply }).unwrap();
+        assert!(app.scene.group_move_enabled, "скрытие слоёв не выключает групповой сдвиг");
+
+        let before = app.scene.raster_layers.clone();
+        let pair_delta_before = before[2].center() - before[0].center();
+
+        let mut session = GroupMoveDrag::begin(Vec2::new(-800.0, 600.0), &app.scene.raster_layers);
+        session.update(&mut app.scene.raster_layers, Some(Vec2::new(-680.0, 520.0)));
+        app.group_move_drag = Some(session);
+        let delta = Vec2::new(120.0, -80.0);
+        for (after, prev) in app.scene.raster_layers.iter().zip(&before) {
+            assert!((after.center() - (prev.center() + delta)).length() < 1e-4);
+            assert_eq!(after.half_size(), prev.half_size());
+            assert!((after.rotation - prev.rotation).abs() < 1e-6);
+            assert_eq!(after.baseline, prev.baseline);
+        }
+        assert!(((app.scene.raster_layers[2].center() - app.scene.raster_layers[0].center()) - pair_delta_before).length() < 1e-4);
+
+        app.toggle_raster_opacity();
+        assert!(app.group_move_drag.is_some(), "T во время группового жеста не сбрасывает перетаскивание");
+        assert_eq!(app.scene.raster_layers[0].center(), before[0].center() + delta);
+
+        app.handle_escape();
+        assert!(app.group_move_drag.is_none());
+        assert!(app.scene.group_move_enabled);
+        assert!(app.scene.show_rasters, "общая галочка видимости растров не меняется");
+        for (after, prev) in app.scene.raster_layers.iter().zip(&before) {
+            assert_eq!(after.bounds, prev.bounds, "Esc вернул точные исходные центры и размеры");
+        }
+
+        // Второй жест с отпусканием кнопки фиксирует сдвиг, а выключение режима
+        // командой панели во время следующего жеста откатывает его.
+        let mut session = GroupMoveDrag::begin(Vec2::ZERO, &app.scene.raster_layers);
+        session.update(&mut app.scene.raster_layers, Some(Vec2::new(33.0, 44.0)));
+        app.group_move_drag = Some(session);
+        assert!(app.end_group_move_drag());
+        assert_eq!(app.scene.raster_layers[0].center(), before[0].center() + Vec2::new(33.0, 44.0));
+
+        let committed = app.scene.raster_layers[0].center();
+        let mut session = GroupMoveDrag::begin(Vec2::ZERO, &app.scene.raster_layers);
+        session.update(&mut app.scene.raster_layers, Some(Vec2::new(-90.0, 15.0)));
+        app.group_move_drag = Some(session);
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: false, reply }).unwrap();
+        assert!(!snapshot.group_move_enabled);
+        assert!(app.group_move_drag.is_none());
+        assert_eq!(app.scene.raster_layers[0].center(), committed);
+    }
+
+    #[test]
+    fn group_move_active_drag_rolls_back_before_delete_and_reorder() {
+        use glam::Vec2;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б", "в"]);
+        for (i, layer) in app.scene.raster_layers.iter_mut().enumerate() {
+            layer.translate(i as f32 * 250.0, 0.0);
+        }
+        run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+
+        let before_delete = app.scene.raster_layers.clone();
+        let mut session = GroupMoveDrag::begin(Vec2::ZERO, &app.scene.raster_layers);
+        session.update(&mut app.scene.raster_layers, Some(Vec2::new(500.0, 0.0)));
+        app.group_move_drag = Some(session);
+        app.delete_layer(0).unwrap();
+        assert!(app.group_move_drag.is_none());
+        assert_eq!(app.scene.raster_layers.len(), 2);
+        assert_eq!(app.scene.raster_layers[0].center(), before_delete[1].center());
+        assert_eq!(app.scene.raster_layers[1].center(), before_delete[2].center());
+
+        let before_move = app.scene.raster_layers.clone();
+        let mut session = GroupMoveDrag::begin(Vec2::ZERO, &app.scene.raster_layers);
+        session.update(&mut app.scene.raster_layers, Some(Vec2::new(0.0, 300.0)));
+        app.group_move_drag = Some(session);
+        run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer { index: 0, up: true, reply }).unwrap();
+        assert!(app.group_move_drag.is_none());
+        assert_eq!(app.scene.raster_layers[0].center(), before_move[1].center());
+        assert_eq!(app.scene.raster_layers[1].center(), before_move[0].center());
+        assert!(app.scene.group_move_enabled, "перестановка слоёв вне жеста не выключает режим");
     }
 }

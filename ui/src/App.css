@@ -342,6 +342,61 @@ body {
   accent-color: #2b5a8c;
 }
 
+.group-actions {
+  margin-top: 14px;
+  border: 1px solid #2a2e37;
+  border-radius: 6px;
+  background: #1d2027;
+}
+
+.group-actions-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  color: #e8eaef;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.group-actions-toggle:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.group-actions-chevron {
+  display: inline-block;
+  width: 14px;
+  color: #9aa0ac;
+}
+
+.group-actions-badge {
+  font-size: 11px;
+  font-weight: 400;
+  color: #4caf7d;
+}
+
+.group-actions-body {
+  padding: 10px;
+  border-top: 1px solid #2a2e37;
+}
+
+.group-actions-body .hint {
+  margin-top: 8px;
+}
+
+.group-block-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b9bec8;
+}
+
 .rasters-header {
   margin-top: 14px;
 }

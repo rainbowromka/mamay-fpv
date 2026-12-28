@@ -1,3 +1,4 @@
+import GroupActionsPanel from "./GroupActionsPanel";
 import RasterCard from "./RasterCard";
 import type {
   BaselinePlacementDto,
@@ -9,6 +10,7 @@ import type {
 type RastersTabProps = {
   showRasters: boolean;
   baselineModeEnabled: boolean;
+  groupMoveEnabled: boolean;
   rasterOpacityEnabled: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
@@ -19,6 +21,7 @@ type RastersTabProps = {
   actionMessage: string | null;
   onShowRastersChange: (visible: boolean) => void;
   onBaselineModeEnabledChange: (enabled: boolean) => void;
+  onGroupMoveEnabledChange: (enabled: boolean) => void;
   onBaselineOptionsChange: (index: number, scale: boolean, rotate: boolean) => void;
   onImport: () => void;
   onSelect: (layer: RasterLayerDto) => void;
@@ -34,6 +37,7 @@ type RastersTabProps = {
 export default function RastersTab({
   showRasters,
   baselineModeEnabled,
+  groupMoveEnabled,
   rasterOpacityEnabled,
   layers,
   selected,
@@ -44,6 +48,7 @@ export default function RastersTab({
   actionMessage,
   onShowRastersChange,
   onBaselineModeEnabledChange,
+  onGroupMoveEnabledChange,
   onBaselineOptionsChange,
   onImport,
   onSelect,
@@ -102,6 +107,12 @@ export default function RastersTab({
         карточке растра включает режим автоматически. Клавиша T в окне сцены переключает режим,
         сохраняя значения ползунков.
       </p>
+
+      <GroupActionsPanel
+        groupMoveEnabled={groupMoveEnabled}
+        disabled={busy || !engineReady}
+        onGroupMoveEnabledChange={onGroupMoveEnabledChange}
+      />
 
       <div className="rasters-header">
         <h2>Растровые слои</h2>

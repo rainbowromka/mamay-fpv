@@ -307,6 +307,9 @@ pub struct SceneDocument {
     /// Включён ли общий режим привязки по базисным линиям (общая галочка
     /// вкладки «Растры»): показ линий и квадратиков и захват их точек.
     pub baseline_mode_enabled: bool,
+    /// Включён ли режим группового сдвига всех растров разом (кнопка в панели
+    /// «Общие действия с растрами»): двигает центры всех слоёв, включая скрытые.
+    pub group_move_enabled: bool,
     /// Растровые слои в порядке добавления: нижние — раньше в списке.
     pub raster_layers: Vec<RasterLayer>,
 }
@@ -328,6 +331,7 @@ impl SceneDocument {
             show_rasters: true,
             raster_opacity_enabled: false,
             baseline_mode_enabled: false,
+            group_move_enabled: false,
             raster_layers: Vec::new(),
         }
     }
@@ -743,6 +747,7 @@ mod tests {
         assert!(layer.visible);
         assert!(layer.baseline_scale && layer.baseline_rotate);
         assert!(!SceneDocument::new().baseline_mode_enabled);
+        assert!(!SceneDocument::new().group_move_enabled);
         // Ширина — исходная 1000 м, высота пропорциональна (500 м), центр в нуле.
         assert!((layer.bounds.max_x - layer.bounds.min_x - DEFAULT_RASTER_WIDTH).abs() < 1e-3);
         assert!(

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import RastersTab from "./RastersTab";
+import SceneTab from "./SceneTab";
 import StatusesTab from "./StatusesTab";
 import SurfaceTab from "./SurfaceTab";
 import {
@@ -178,6 +179,13 @@ export default function App() {
       <nav className="tabs" aria-label="Разделы панели">
         <button
           type="button"
+          className={activeTab === "scene" ? "tab tab-active" : "tab"}
+          onClick={() => setActiveTab("scene")}
+        >
+          Сцена
+        </button>
+        <button
+          type="button"
           className={activeTab === "surface" ? "tab tab-active" : "tab"}
           onClick={() => setActiveTab("surface")}
         >
@@ -297,6 +305,31 @@ export default function App() {
                 }),
               null
             )
+          }
+        />
+      )}
+
+      {activeTab === "scene" && (
+        <SceneTab
+          scenePath={snapshot?.scene_path ?? null}
+          canUndo={snapshot?.can_undo ?? false}
+          canRedo={snapshot?.can_redo ?? false}
+          missingPaths={layers
+            .filter((layer) => layer.image_missing)
+            .map((layer) => layer.path)}
+          disabled={busy || !engineReady}
+          actionMessage={actionMessage}
+          onSave={(saveAs) =>
+            runCommand(() => invoke("save_scene", { saveAs }), "Сцена сохранена")
+          }
+          onLoad={() =>
+            runCommand(() => invoke("load_scene"), "Сцена загружена")
+          }
+          onUndo={() =>
+            runCommand(() => invoke("undo_operation"), "Операция отменена")
+          }
+          onRedo={() =>
+            runCommand(() => invoke("redo_operation"), "Операция повторена")
           }
         />
       )}

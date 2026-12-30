@@ -92,6 +92,27 @@ pub fn fit_image(image: &DecodedImage, limit: u32) -> DecodedImage {
     DecodedImage { width, height, rgba: resized.into_raw() }
 }
 
+/// Текстура-плейсхолдер для слоя, чей файл изображения отсутствует или не
+/// читается: контрастная шахматная заливка, чтобы на сцене было видно, где
+/// находится слой с потерянной картинкой, а индексы GPU-слоёв не сдвигались.
+pub fn missing_placeholder_image() -> DecodedImage {
+    const SIZE: u32 = 64;
+    const CELL: u32 = 8;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dark = (x / CELL + y / CELL).is_multiple_of(2);
+            let color: [u8; 4] = if dark {
+                [225, 70, 110, 255]
+            } else {
+                [50, 50, 60, 255]
+            };
+            rgba.extend_from_slice(&color);
+        }
+    }
+    DecodedImage { width: SIZE, height: SIZE, rgba }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +180,15 @@ mod tests {
         let (w, h) = fit_within(10_000, 5000, 8192);
         assert!(w <= 8192 && h <= 8192);
         assert!((w as f64 / h as f64 - 2.0).abs() < 0.01, "пропорция потеряна: {w}×{h}");
+    }
+
+    #[test]
+    fn missing_placeholder_has_valid_size_and_opaque_checkerboard() {
+        let image = missing_placeholder_image();
+        assert_eq!((image.width, image.height), (64, 64));
+        assert_eq!(image.rgba.len(), 64 * 64 * 4);
+        assert_ne!(&image.rgba[0..4], &image.rgba[(8 * 64) * 4..(8 * 64 + 1) * 4]);
+        assert!(image.rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 
     #[test]

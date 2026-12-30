@@ -364,6 +364,31 @@ async fn move_raster_layer(
     .await
 }
 
+/// Сохраняет сцену в JSON. При `save_as = false` движок пишет в известный путь
+/// (или спрашивает его при первом сохранении), при `save_as = true` — диалог.
+#[tauri::command]
+async fn save_scene(state: State<'_, EngineState>, save_as: bool) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SaveScene { save_as, reply }).await
+}
+
+/// Загружает сцену из выбранного через диалог JSON-файла.
+#[tauri::command]
+async fn load_scene(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::LoadScene { reply }).await
+}
+
+/// Отменяет последнюю операцию с растрами.
+#[tauri::command]
+async fn undo_operation(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::Undo { reply }).await
+}
+
+/// Повторяет ранее отменённую операцию с растрами.
+#[tauri::command]
+async fn redo_operation(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::Redo { reply }).await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -422,7 +447,11 @@ fn main() {
             apply_group_scale,
             move_raster_layer,
             set_raster_layer_opacity,
-            set_raster_opacity_enabled
+            set_raster_opacity_enabled,
+            save_scene,
+            load_scene,
+            undo_operation,
+            redo_operation
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -585,6 +614,7 @@ mod tests {
                 has_baseline: false,
                 baseline_scale: true,
                 baseline_rotate: true,
+                image_missing: false,
             }],
             selected: Some(0),
             show_surface: true,
@@ -596,6 +626,9 @@ mod tests {
             edit_mode: None,
             baseline_placement: None,
             group_scale: None,
+            scene_path: None,
+            can_undo: false,
+            can_redo: false,
         }
     }
 
@@ -612,10 +645,14 @@ mod tests {
         assert_eq!(value["group_scale"], Value::Null);
         assert_eq!(value["edit_mode"], Value::Null);
         assert_eq!(value["baseline_placement"], Value::Null);
+        assert_eq!(value["scene_path"], Value::Null);
+        assert_eq!(value["can_undo"], json!(false));
+        assert_eq!(value["can_redo"], json!(false));
         let layer = &value["layers"][0];
         assert_eq!(layer["baseline_scale"], json!(true));
         assert_eq!(layer["baseline_rotate"], json!(true));
         assert_eq!(layer["has_baseline"], json!(false));
+        assert_eq!(layer["image_missing"], json!(false));
         assert_eq!(layer["index"], json!(0));
         assert_eq!(layer["name"], json!("орто"));
         assert_eq!(layer["path"], json!("ortho.png"));
@@ -678,5 +715,7 @@ mod tests {
         assert!(message.contains('3'), "нет индекса: {message}");
         let message = mamay_fpv::panel::PanelError::NoSceneWindow.to_string();
         assert!(message.contains("окно сцены"), "нет контекста: {message}");
+        let message = mamay_fpv::panel::PanelError::SceneIo("файл не найден".to_owned()).to_string();
+        assert_eq!(message, "файл не найден");
     }
 }

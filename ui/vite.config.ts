@@ -9,6 +9,10 @@ export default defineConfig(async () => ({
   plugins: [react()],
   // Очистку терминала оставляем Tauri, чтобы не затирать его вывод.
   clearScreen: false,
+  // Временные файлы кэша Vite кладём в target/, который игнорирует наблюдатель
+  // `tauri dev`: иначе создание node_modules/.vite-temp перезапускает панель
+  // (и вместе с ней окно сцены) прямо при старте.
+  cacheDir: "../target/vite-cache",
   server: {
     port: 1420,
     strictPort: true,

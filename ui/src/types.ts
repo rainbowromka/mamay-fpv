@@ -49,6 +49,8 @@ export type RasterLayerDto = {
   baseline_scale: boolean;
   /** Поворачивать растр при перетаскивании точек линии привязки. */
   baseline_rotate: boolean;
+  /** Файл картинки не найден: на сцене рисуется плейсхолдер. */
+  image_missing: boolean;
 };
 
 export type GroupScaleDto = {
@@ -78,9 +80,13 @@ export type SceneSnapshot = {
   edit_mode: RasterEditModeDto | null;
   baseline_placement: BaselinePlacementDto | null;
   group_scale: GroupScaleDto | null;
+  /** Путь последнего сохранения/загрузки сцены (null — ещё не сохранялась). */
+  scene_path: string | null;
+  can_undo: boolean;
+  can_redo: boolean;
 };
 
-export type TabId = "surface" | "rasters" | "statuses";
+export type TabId = "scene" | "surface" | "rasters" | "statuses";
 
 export function toState(payload: EngineEventPayload): EngineState {
   switch (payload.type) {

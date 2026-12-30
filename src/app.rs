@@ -21,6 +21,7 @@ use crate::group_transform::{
     GROUP_SCALE_MARKER_COLOR, GROUP_SCALE_SQUARE_SIDE_PX, GroupMoveDrag, GroupScaleSession,
     parse_real_meters,
 };
+use crate::history::History;
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
 use crate::panel::{
     BaselinePlacementDto, GroupScaleDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
@@ -31,6 +32,7 @@ use crate::renderer::{RenderError, Renderer};
 use crate::scene::{
     GRID_VIEW_CELLS, RasterLayer, Rect, SceneDocument, SURFACE_Z, raster_swap_pair,
 };
+use crate::scene_io;
 
 pub const WINDOW_TITLE: &str = "Мамай FPV";
 pub const INITIAL_WIDTH: u32 = 1280;
@@ -341,6 +343,13 @@ pub struct App {
     scene_requested: bool,
     /// Начальная геометрия окна сцены от панели; `None` — размеры по умолчанию.
     scene_window_geometry: Option<SceneWindowGeometry>,
+    /// История отмены и повтора операций с растрами.
+    history: History,
+    /// Путь последнего сохранения/загрузки сцены (для `Ctrl+S` без диалога).
+    scene_path: Option<std::path::PathBuf>,
+    /// Состояние модификаторов окна сцены для горячих клавиш Ctrl+Z/Y/S/O.
+    ctrl_pressed: bool,
+    shift_pressed: bool,
 }
 
 impl App {
@@ -419,6 +428,7 @@ impl App {
         self.last_frame = Some(Instant::now());
         self.controller = Some(EditorCameraController::from_camera(renderer.camera()));
         self.renderer = Some(renderer);
+        self.rebuild_rasters_gpu();
         self.window = Some(window);
         self.emit(EngineEvent::Started);
     }
@@ -513,12 +523,14 @@ impl App {
             .and_then(|stem| stem.to_str())
             .map(str::to_owned)
             .unwrap_or_else(|| "слой".to_owned());
+        let before = self.scene.clone();
         let index = self.scene.add_raster_layer(RasterLayer::new(
             name,
             path,
             image.width,
             image.height,
         ));
+        self.history.push(before);
         let layer = &self.scene.raster_layers[index];
         self.renderer
             .as_mut()
@@ -566,13 +578,21 @@ impl App {
                 stage: placement.stage(),
             });
         let group_scale = self.group_scale.as_ref().map(GroupScaleDto::from);
-        SceneSnapshot::from_document(
-            &self.scene,
-            self.selected_layer,
-            edit_mode,
-            baseline_placement,
-            group_scale,
-        )
+        SceneSnapshot {
+            scene_path: self
+                .scene_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            can_undo: self.history.can_undo(),
+            can_redo: self.history.can_redo(),
+            ..SceneSnapshot::from_document(
+                &self.scene,
+                self.selected_layer,
+                edit_mode,
+                baseline_placement,
+                group_scale,
+            )
+        }
     }
 
     /// Импорт растра по команде панели. Без окна сцены — ошибка; отмена
@@ -614,7 +634,9 @@ impl App {
         self.rollback_active_raster_drag();
         self.rollback_active_baseline_drag();
         self.rollback_group_move_drag();
+        let before = self.scene.clone();
         self.scene.remove_raster_layer(index);
+        self.history.push(before);
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.remove_raster(index), "GPU-слой отсутствует");
         }
@@ -779,6 +801,7 @@ impl App {
         let Some(real_meters) = parse_real_meters(meters) else {
             return Err(PanelError::InvalidGroupScaleInput);
         };
+        let before = self.scene.clone();
         let applied = {
             let Some(session) = self.group_scale.as_ref() else {
                 return Err(PanelError::InvalidGroupScaleInput);
@@ -788,12 +811,219 @@ impl App {
         if applied.is_none() {
             return Err(PanelError::InvalidGroupScaleInput);
         }
+        self.history.push(before);
         self.group_scale = None;
         self.sync_all_rasters_geometry();
         if let Some(window) = &self.window {
             window.set_cursor(CursorIcon::Default);
         }
         Ok(self.snapshot())
+    }
+
+    /// Сохраняет документ в файл и запоминает путь (для следующего `Ctrl+S`).
+    fn save_scene_to_path(&mut self, path: &std::path::Path) -> Result<(), PanelError> {
+        let path = scene_io::with_json_extension(path.to_path_buf());
+        scene_io::save_scene(&path, &self.scene)?;
+        self.scene_path = Some(path);
+        self.status_message = None;
+        Ok(())
+    }
+
+    /// Загружает документ из файла атомарно: при ошибке чтения или формата
+    /// текущая сцена и история не меняются. При успехе история очищается,
+    /// активные режимы сбрасываются, GPU пересобирается (для отсутствующих
+    /// картинок — плейсхолдер и `image_missing`).
+    fn load_scene_from_path(&mut self, path: &std::path::Path) -> Result<(), PanelError> {
+        let loaded = scene_io::load_scene(path)?;
+        self.baseline_placement = None;
+        self.baseline_drag = None;
+        self.raster_edit = None;
+        self.group_move_drag = None;
+        self.group_scale = None;
+        self.history.clear();
+        self.scene = loaded;
+        self.scene_path = Some(path.to_path_buf());
+        self.selected_layer = None;
+        self.selection_state = None;
+        self.reset_cursor_default();
+
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_surface_visible(self.scene.show_surface);
+            renderer.set_grid_visible(self.scene.show_grid);
+            renderer.set_rasters_visible(self.scene.show_rasters);
+        }
+        self.grid_step = None;
+        let missing = self.rebuild_rasters_gpu();
+        self.status_message = if missing.is_empty() {
+            None
+        } else {
+            Some(format!("Файлы картинок не найдены ({})", missing.len()))
+        };
+        Ok(())
+    }
+
+    /// Сохранение по команде панели или горячей клавише: в известный путь без
+    /// диалога (кроме `save_as`) либо через системный диалог `rfd`.
+    fn save_scene_for_panel(&mut self, save_as: bool) -> PanelReply {
+        if !save_as
+            && let Some(path) = self.scene_path.clone()
+        {
+            self.save_scene_to_path(&path)?;
+            return Ok(self.snapshot());
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(if save_as { "Сохранить сцену как…" } else { "Сохранить сцену" })
+            .add_filter("Файл сцены Мамай (*.json)", &[scene_io::SCENE_FILE_EXTENSION])
+            .set_file_name("scene.json");
+        if let Some(dir) = self
+            .scene_path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .filter(|dir| dir.exists())
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.save_file() else {
+            return Ok(self.snapshot());
+        };
+        self.save_scene_to_path(&path)?;
+        Ok(self.snapshot())
+    }
+
+    /// Загрузка по команде панели или `Ctrl+O`: диалог `rfd` →
+    /// [`App::load_scene_from_path`]. Отмена диалога — текущий снимок.
+    fn load_scene_for_panel(&mut self) -> PanelReply {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Загрузить сцену")
+            .add_filter("Файл сцены Мамай (*.json)", &[scene_io::SCENE_FILE_EXTENSION])
+            .pick_file()
+        else {
+            return Ok(self.snapshot());
+        };
+        self.load_scene_from_path(&path)?;
+        Ok(self.snapshot())
+    }
+
+    /// Отмена последней операции с растрами. Флаги интерфейса (поверхность,
+    /// сетка, видимость растров, полупрозрачность, режимы привязки и сдвига)
+    /// не откатываются — восстанавливаются слои и их параметры.
+    fn undo_operation(&mut self) -> PanelReply {
+        let Some(restored) = self.history.undo(&self.scene) else {
+            return Ok(self.snapshot());
+        };
+        self.restore_history_scene(restored);
+        Ok(self.snapshot())
+    }
+
+    /// Повтор ранее отменённой операции с растрами (см. [`App::undo_operation`]).
+    fn redo_operation(&mut self) -> PanelReply {
+        let Some(restored) = self.history.redo(&self.scene) else {
+            return Ok(self.snapshot());
+        };
+        self.restore_history_scene(restored);
+        Ok(self.snapshot())
+    }
+
+    fn restore_history_scene(&mut self, mut restored: SceneDocument) {
+        restored.show_surface = self.scene.show_surface;
+        restored.show_grid = self.scene.show_grid;
+        restored.show_rasters = self.scene.show_rasters;
+        restored.raster_opacity_enabled = self.scene.raster_opacity_enabled;
+        restored.baseline_mode_enabled = self.scene.baseline_mode_enabled;
+        restored.group_move_enabled = self.scene.group_move_enabled;
+
+        self.baseline_placement = None;
+        self.baseline_drag = None;
+        self.raster_edit = None;
+        self.group_move_drag = None;
+        self.group_scale = None;
+        self.history.cancel_gesture();
+        self.scene = restored;
+        self.selected_layer = self.selected_layer.and_then(|index| {
+            if self.scene.raster_layers.is_empty() {
+                None
+            } else {
+                Some(index.min(self.scene.raster_layers.len() - 1))
+            }
+        });
+        self.selection_state = None;
+        self.reset_cursor_default();
+        self.rebuild_rasters_gpu();
+        self.status_message = None;
+    }
+
+    /// Перечитывает картинки слоёв с диска и пересоздаёт все GPU-растры в
+    /// порядке `scene.raster_layers`. Отсутствующие/битые файлы заменяются
+    /// плейсхолдером и помечаются `image_missing`, слои не удаляются. Возвращает
+    /// пути пропавших файлов. Без GPU помечает только флаги слоёв.
+    fn rebuild_rasters_gpu(&mut self) -> Vec<std::path::PathBuf> {
+        let mut images = Vec::with_capacity(self.scene.raster_layers.len());
+        let mut missing = Vec::new();
+        for layer in &mut self.scene.raster_layers {
+            match raster::load_raster(&layer.path) {
+                Ok(image) => {
+                    layer.image_missing = false;
+                    images.push(image);
+                }
+                Err(_) => {
+                    layer.image_missing = true;
+                    missing.push(layer.path.clone());
+                    images.push(raster::missing_placeholder_image());
+                }
+            }
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.clear_rasters();
+            let max_texture = renderer.max_texture_dimension();
+            let opacity_enabled = self.scene.raster_opacity_enabled;
+            for (layer, image) in self.scene.raster_layers.iter().zip(&images) {
+                let fitted = raster::fit_image(image, max_texture);
+                renderer.add_raster(
+                    &fitted,
+                    layer.quad_corners(),
+                    layer.effective_opacity(opacity_enabled),
+                    layer.visible,
+                );
+            }
+            renderer.set_rasters_visible(self.scene.show_rasters);
+        }
+        self.selection_state = None;
+        self.sync_selection();
+        missing
+    }
+
+    fn reset_cursor_default(&mut self) {
+        if let Some(window) = &self.window {
+            window.set_cursor(CursorIcon::Default);
+        }
+    }
+
+    fn undo_hotkey(&mut self) {
+        if let Err(error) = self.undo_operation() {
+            self.status_message = Some(error.to_string());
+        }
+        self.after_scene_mutation();
+    }
+
+    fn redo_hotkey(&mut self) {
+        if let Err(error) = self.redo_operation() {
+            self.status_message = Some(error.to_string());
+        }
+        self.after_scene_mutation();
+    }
+
+    fn save_scene_hotkey(&mut self, save_as: bool) {
+        if let Err(error) = self.save_scene_for_panel(save_as) {
+            self.status_message = Some(error.to_string());
+        }
+        self.after_scene_mutation();
+    }
+
+    fn load_scene_hotkey(&mut self) {
+        if let Err(error) = self.load_scene_for_panel() {
+            self.status_message = Some(error.to_string());
+        }
+        self.after_scene_mutation();
     }
 
     /// Клик ЛКМ в окне сцены при активной сессии группового масштабирования:
@@ -956,6 +1186,7 @@ impl App {
             Some(index) => {
                 self.selected_layer = Some(index);
                 self.scene.baseline_mode_enabled = true;
+                self.history.begin(self.scene.clone());
                 let layer = &mut self.scene.raster_layers[index];
                 self.baseline_placement = Some(BaselinePlacement::start(index, layer));
                 if let Some(window) = &self.window {
@@ -975,6 +1206,7 @@ impl App {
     /// исходную линию из резерва и сбрасывает курсор в обычный.
     fn cancel_active_baseline_placement(&mut self) {
         if let Some(mut placement) = self.baseline_placement.take() {
+            self.history.cancel_gesture();
             if let Some(layer) = self.scene.raster_layers.get_mut(placement.layer) {
                 placement.cancel(layer);
             }
@@ -1005,6 +1237,7 @@ impl App {
             };
             if exit {
                 self.baseline_placement = None;
+                self.history.cancel_gesture();
                 if let Some(window) = &self.window {
                     window.set_cursor(CursorIcon::Default);
                 }
@@ -1094,6 +1327,7 @@ impl App {
 
         if result.finished {
             self.baseline_placement = None;
+            self.history.commit(&self.scene);
             if let Some(window) = &self.window {
                 window.set_cursor(CursorIcon::Default);
             }
@@ -1124,6 +1358,7 @@ impl App {
     /// привязки: слой возвращается к геометрии момента нажатия, GPU обновляется.
     /// Возвращает `true`, если активное перетаскивание было сброшено.
     fn rollback_active_baseline_drag(&mut self) -> bool {
+        self.history.cancel_gesture();
         let Some(drag) = self.baseline_drag.take() else {
             return false;
         };
@@ -1201,6 +1436,7 @@ impl App {
             // Обе галочки слоя сняты: жест не начинается и растр не меняется.
             return false;
         };
+        self.history.begin(self.scene.clone());
         self.baseline_drag = Some(session);
         true
     }
@@ -1233,6 +1469,7 @@ impl App {
     fn end_baseline_mode_drag(&mut self) -> bool {
         if self.baseline_drag.is_some() {
             self.baseline_drag = None;
+            self.history.commit(&self.scene);
             self.after_scene_mutation();
             true
         } else {
@@ -1305,6 +1542,7 @@ impl App {
     /// обновляет вершинный буфер на GPU и рамку выделения без события панели.
     /// Возвращает `true`, если активный жест был отменён.
     fn rollback_active_raster_drag(&mut self) -> bool {
+        self.history.cancel_gesture();
         let Some(edit) = &mut self.raster_edit else {
             return false;
         };
@@ -1360,11 +1598,16 @@ impl App {
             cursor_y: cursor.1,
             viewport_height: height as f32,
         };
-        let layer = &self.scene.raster_layers[target];
-        if let Some(edit) = &mut self.raster_edit {
-            return edit.begin_drag(layer, start);
+        let started = {
+            let layer = &self.scene.raster_layers[target];
+            self.raster_edit
+                .as_mut()
+                .is_some_and(|edit| edit.begin_drag(layer, start))
+        };
+        if started {
+            self.history.begin(self.scene.clone());
         }
-        false
+        started
     }
 
     /// Обновляет целевой слой во время активного жеста (перенос в точку XY
@@ -1400,6 +1643,7 @@ impl App {
             edit.end_drag();
         }
         if was_dragging {
+            self.history.commit(&self.scene);
             self.after_scene_mutation();
         }
         was_dragging
@@ -1429,6 +1673,7 @@ impl App {
         let Some(point) = self.cursor_ground_point() else {
             return false;
         };
+        self.history.begin(self.scene.clone());
         self.group_move_drag = Some(GroupMoveDrag::begin(point, &self.scene.raster_layers));
         true
     }
@@ -1452,6 +1697,7 @@ impl App {
     /// Отпускание левой кнопки фиксирует групповой сдвиг и сообщает панель свежий снимок.
     fn end_group_move_drag(&mut self) -> bool {
         if self.group_move_drag.take().is_some() {
+            self.history.commit(&self.scene);
             self.after_scene_mutation();
             return true;
         }
@@ -1461,6 +1707,7 @@ impl App {
     /// Откатывает активный групповой жест к центрам на момент нажатия кнопки мыши,
     /// не выключая сам режим. Возвращает `true`, если жест был активен.
     fn rollback_group_move_drag(&mut self) -> bool {
+        self.history.cancel_gesture();
         let Some(drag) = self.group_move_drag.take() else {
             return false;
         };
@@ -1485,7 +1732,9 @@ impl App {
         self.rollback_active_raster_drag();
         self.rollback_active_baseline_drag();
         self.rollback_group_move_drag();
+        let before = self.scene.clone();
         debug_assert!(self.scene.move_raster_layer(index, up));
+        self.history.push(before);
         if let Some(renderer) = &mut self.renderer {
             debug_assert!(renderer.move_raster(index, up), "GPU-слои синхронны документу");
         }
@@ -1581,6 +1830,22 @@ impl App {
             }
             EngineCommand::SetRasterOpacityEnabled { enabled, reply } => {
                 let result = self.set_raster_opacity_enabled(enabled);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SaveScene { save_as, reply } => {
+                let result = self.save_scene_for_panel(save_as);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::LoadScene { reply } => {
+                let result = self.load_scene_for_panel();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::Undo { reply } => {
+                let result = self.undo_operation();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::Redo { reply } => {
+                let result = self.redo_operation();
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::RequestSnapshot { reply } => {
@@ -1777,6 +2042,8 @@ impl ApplicationHandler<EngineCommand> for App {
             WindowEvent::Focused(focused) => {
                 self.is_focused = focused;
                 if !focused {
+                    self.ctrl_pressed = false;
+                    self.shift_pressed = false;
                     if let Some(controller) = &mut self.controller {
                         controller.release_all();
                     }
@@ -1792,6 +2059,10 @@ impl ApplicationHandler<EngineCommand> for App {
                     window.set_cursor(CursorIcon::Default);
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.ctrl_pressed = modifiers.state().control_key();
+                self.shift_pressed = modifiers.state().shift_key();
+            }
             WindowEvent::KeyboardInput {
                 event, is_synthetic, ..
             } => {
@@ -1804,7 +2075,35 @@ impl ApplicationHandler<EngineCommand> for App {
                     return;
                 };
                 let pressed = event.state == ElementState::Pressed;
-                if let Some(key) = move_key_for(code) {
+                // При зажатом Ctrl клавиши движения камеры (WASD) не работают
+                // на нажатие (отпускание пропускаем, чтобы клавиша не залипала),
+                // а комбинации Ctrl+Z/Y/S/O обрабатываются первыми.
+                if self.ctrl_pressed && pressed && !event.repeat {
+                    match code {
+                        KeyCode::KeyZ => {
+                            if self.shift_pressed {
+                                self.redo_hotkey();
+                            } else {
+                                self.undo_hotkey();
+                            }
+                            return;
+                        }
+                        KeyCode::KeyY => {
+                            self.redo_hotkey();
+                            return;
+                        }
+                        KeyCode::KeyS => {
+                            self.save_scene_hotkey(self.shift_pressed);
+                            return;
+                        }
+                        KeyCode::KeyO => {
+                            self.load_scene_hotkey();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(key) = move_key_for(code).filter(|_| !self.ctrl_pressed || !pressed) {
                     if let Some(controller) = &mut self.controller {
                         controller.set_key(key, pressed);
                     }
@@ -3747,5 +4046,220 @@ mod tests {
         run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
         app.toggle_raster_opacity();
         assert!(app.group_scale.is_some());
+    }
+
+    #[test]
+    fn undo_redo_delete_import_and_move_order_via_panel_commands() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["низ", "середина", "верх"]);
+        app.history.clear();
+
+        let s = run_panel(&mut app, |reply| EngineCommand::DeleteRaster { index: 1, reply }).unwrap();
+        assert_eq!(s.layers.len(), 2);
+        assert!(s.can_undo && !s.can_redo);
+
+        let u = run_panel(&mut app, |reply| EngineCommand::Undo { reply }).unwrap();
+        assert_eq!(u.layers.len(), 3);
+        assert_eq!(u.layers[0].name, "верх");
+        assert!(!u.can_undo && u.can_redo);
+        assert_eq!(u.scene_path, None);
+
+        let r = run_panel(&mut app, |reply| EngineCommand::Redo { reply }).unwrap();
+        assert_eq!(r.layers.len(), 2);
+        assert_eq!(r.layers[0].name, "верх");
+        assert_eq!(r.layers[1].name, "низ");
+
+        // Новая операция после отмены очищает стопку повтора.
+        run_panel(&mut app, |reply| EngineCommand::Undo { reply }).unwrap();
+        run_panel(&mut app, |reply| EngineCommand::MoveRasterLayer { index: 0, up: true, reply }).unwrap();
+        let after_new = app.snapshot();
+        assert!(after_new.can_undo && !after_new.can_redo);
+
+        // Порядок документа после обмена: ["середина", "низ", "верх"],
+        // в списке панели (сверху вниз) слой "низ" стал вторым (индекс 1).
+        assert_eq!(
+            after_new.layers.iter().find(|l| l.index == 0).map(|l| l.name.as_str()),
+            Some("середина")
+        );
+
+        // Повтор без доступных шагов — текущий снимок без ошибки.
+        let noop = run_panel(&mut app, |reply| EngineCommand::Redo { reply }).unwrap();
+        assert_eq!(noop, after_new);
+    }
+
+    #[test]
+    fn undo_redo_group_scale_preserves_ui_flags_and_skips_invalid_input() {
+        use glam::Vec2;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        app.scene.raster_layers[0].bounds = Rect {
+            min_x: 50.0,
+            min_y: 0.0,
+            max_x: 150.0,
+            max_y: 100.0,
+        };
+        let original = app.scene.raster_layers.clone();
+
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        app.group_scale.as_mut().unwrap().click(Vec2::new(100.0, 50.0), None);
+        app.group_scale.as_mut().unwrap().click(Vec2::new(100.0, 150.0), Some(60.0));
+
+        // Ошибка валидации не записывает историю и не двигает точки.
+        run_panel(&mut app, |reply| EngineCommand::ApplyGroupScale { meters: "0".to_owned(), reply })
+            .unwrap_err();
+        assert!(!app.snapshot().can_undo);
+
+        run_panel(&mut app, |reply| EngineCommand::ApplyGroupScale { meters: "200".to_owned(), reply }).unwrap();
+        assert!(app.snapshot().can_undo);
+        let scaled = app.scene.raster_layers.clone();
+        assert_ne!(scaled[0].half_size(), original[0].half_size());
+
+        // Пользователь переключил флаги интерфейса — отмена их не переключает обратно.
+        app.scene.show_grid = false;
+        app.scene.raster_opacity_enabled = true;
+        let u = run_panel(&mut app, |reply| EngineCommand::Undo { reply }).unwrap();
+        assert!(u.can_redo);
+        // Тестовые пути "x.png" нет на диске — rebuild помечает image_missing,
+        // поэтому сравниваем параметры преобразования слоёв.
+        for (got, expected) in app.scene.raster_layers.iter().zip(&original) {
+            assert_eq!(got.bounds, expected.bounds);
+            assert_eq!(got.rotation, expected.rotation);
+            assert_eq!(got.baseline, expected.baseline);
+        }
+        assert!(!app.scene.show_grid && app.scene.raster_opacity_enabled);
+
+        let r = run_panel(&mut app, |reply| EngineCommand::Redo { reply }).unwrap();
+        for (got, expected) in app.scene.raster_layers.iter().zip(&scaled) {
+            assert_eq!(got.bounds, expected.bounds);
+            assert_eq!(got.rotation, expected.rotation);
+        }
+        assert!(r.can_undo && !r.can_redo);
+        let _ = u;
+    }
+
+    #[test]
+    fn double_undo_to_empty_scene_does_not_underflow_selection() {
+        let mut app = App::default();
+        // Оба импорта — через историю, как при реальном импорте двух растров.
+        let before_first = app.scene.clone();
+        app.scene.add_raster_layer(RasterLayer::new(
+            "первый".into(),
+            std::path::PathBuf::from("x.png"),
+            10,
+            10,
+        ));
+        app.history.push(before_first);
+
+        // Импорт второго слоя (без окна): снимок «до» в историю + слой.
+        let before_second = app.scene.clone();
+        app.scene.add_raster_layer(RasterLayer::new(
+            "второй".into(),
+            std::path::PathBuf::from("x.png"),
+            10,
+            10,
+        ));
+        app.history.push(before_second);
+        app.selected_layer = Some(1);
+
+        let first = run_panel(&mut app, |reply| EngineCommand::Undo { reply }).unwrap();
+        assert_eq!(first.layers.len(), 1);
+        assert_eq!(app.selected_layer, Some(0));
+
+        let second = run_panel(&mut app, |reply| EngineCommand::Undo { reply }).unwrap();
+        assert!(second.layers.is_empty());
+        assert_eq!(second.selected, None);
+        assert!(second.can_redo && !second.can_undo);
+
+        let restored = run_panel(&mut app, |reply| EngineCommand::Redo { reply }).unwrap();
+        assert_eq!(restored.layers.len(), 1);
+        assert_eq!(restored.layers[0].name, "первый");
+    }
+
+    #[test]
+    fn cancelled_baseline_placement_creates_no_history_step() {
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а"]);
+        app.history.clear();
+        run_panel(&mut app, |reply| EngineCommand::SetBaselinePlacement { index: Some(0), reply }).unwrap();
+        assert!(app.baseline_placement.is_some());
+        // Esc отменяет постановку целиком — история пуста.
+        app.handle_escape();
+        assert!(app.baseline_placement.is_none());
+        assert!(!app.snapshot().can_undo);
+        assert!(app.scene.raster_layers[0].baseline.is_none());
+    }
+
+    #[test]
+    fn save_and_load_scene_roundtrip_and_missing_image_placeholder_flag() {
+        use glam::Vec2;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mamay-app-scene-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        std::fs::create_dir_all(dir.join("scenes")).unwrap();
+
+        let save_png = |path: &std::path::Path| {
+            let image = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+            image.save(path).unwrap();
+        };
+        let img_a = dir.join("img/a.png");
+        let img_b = dir.join("img/b.png");
+        save_png(&img_a);
+        save_png(&img_b);
+
+        let mut app = App::default();
+        let mut a = RasterLayer::new("а".into(), img_a.clone(), 4, 4);
+        a.opacity = 0.4;
+        a.rotation = 0.5;
+        a.baseline = Some(crate::baseline::Baseline { a: Vec2::new(-0.5, 0.0), b: Vec2::new(0.5, 0.0) });
+        app.scene.add_raster_layer(a);
+        let mut b = RasterLayer::new("б".into(), img_b.clone(), 4, 4);
+        b.visible = false;
+        b.translate(300.0, 100.0);
+        app.scene.add_raster_layer(b);
+        let expected_layers = app.scene.raster_layers.clone();
+
+        let requested = dir.join("scenes/map");
+        app.save_scene_to_path(&requested).expect("сохранение в новый путь");
+        let saved_file = dir.join("scenes/map.json");
+        assert!(saved_file.exists(), "расширение .json добавлено");
+        assert_eq!(app.snapshot().scene_path, Some(saved_file.display().to_string()));
+        // Меняем сцену, потом загружаем файл: параметры и порядок совпадают,
+        // история после загрузки пуста.
+        app.scene.raster_layers[0].translate(999.0, 0.0);
+        app.delete_layer(1).unwrap();
+        app.load_scene_from_path(&saved_file).expect("загрузка сохранённой сцены");
+        assert_eq!(app.scene.raster_layers, expected_layers);
+        assert!(!app.snapshot().can_undo && !app.snapshot().can_redo);
+        assert_eq!(app.selected_layer, None);
+        assert_eq!(app.scene_path, Some(saved_file.clone()));
+
+        // Удаляем один PNG с диска: сцена открывается, слой помечен image_missing.
+        std::fs::remove_file(&img_b).unwrap();
+        app.load_scene_from_path(&saved_file).expect("открытие с пропавшей картинкой");
+        assert_eq!(app.scene.raster_layers.len(), 2);
+        assert!(!app.scene.raster_layers[0].image_missing);
+        assert!(app.scene.raster_layers[1].image_missing);
+        assert_eq!(app.scene.raster_layers[1].bounds, expected_layers[1].bounds);
+        assert!(app
+            .snapshot()
+            .layers
+            .iter()
+            .any(|l| l.index == 1 && l.image_missing && l.name == "б"));
+
+        // Битый JSON не портит текущую сцену.
+        let before = app.scene.clone();
+        std::fs::write(&saved_file, b"broken").unwrap();
+        assert!(app.load_scene_from_path(&saved_file).is_err());
+        assert_eq!(app.scene, before);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

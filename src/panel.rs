@@ -60,6 +60,8 @@ pub struct RasterLayerDto {
     pub baseline_scale: bool,
     /// Галочка «Поворачивать» при перетаскивании точек базисной линии.
     pub baseline_rotate: bool,
+    /// Файл картинки не найден: на сцене рисуется плейсхолдер, карточка помечена.
+    pub image_missing: bool,
 }
 
 /// Активный режим редактирования растра в снимке: какой инструмент включён
@@ -126,6 +128,10 @@ pub struct SceneSnapshot {
     pub edit_mode: Option<RasterEditModeDto>,
     pub baseline_placement: Option<BaselinePlacementDto>,
     pub group_scale: Option<GroupScaleDto>,
+    /// Путь к файлу сцены, если сцена уже сохранялась или загружалась.
+    pub scene_path: Option<String>,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 impl SceneSnapshot {
@@ -154,6 +160,7 @@ impl SceneSnapshot {
                 has_baseline: layer.baseline.is_some(),
                 baseline_scale: layer.baseline_scale,
                 baseline_rotate: layer.baseline_rotate,
+                image_missing: layer.image_missing,
             })
             .collect();
         Self {
@@ -168,6 +175,9 @@ impl SceneSnapshot {
             edit_mode,
             baseline_placement,
             group_scale,
+            scene_path: None,
+            can_undo: false,
+            can_redo: false,
         }
     }
 }
@@ -185,6 +195,8 @@ pub enum PanelError {
     Raster(RasterError),
     /// Нет двух опорных точек или введённое расстояние в метрах некорректно.
     InvalidGroupScaleInput,
+    /// Ошибка сохранения или загрузки файла сцены.
+    SceneIo(String),
 }
 
 impl fmt::Display for PanelError {
@@ -204,6 +216,7 @@ impl fmt::Display for PanelError {
                 f,
                 "групповой масштаб не применён: укажите две разнесённые точки и введите положительное расстояние в метрах"
             ),
+            Self::SceneIo(message) => write!(f, "{message}"),
         }
     }
 }
@@ -213,6 +226,12 @@ impl std::error::Error for PanelError {}
 impl From<RasterError> for PanelError {
     fn from(error: RasterError) -> Self {
         Self::Raster(error)
+    }
+}
+
+impl From<crate::scene_io::SceneIoError> for PanelError {
+    fn from(error: crate::scene_io::SceneIoError) -> Self {
+        Self::SceneIo(error.to_string())
     }
 }
 

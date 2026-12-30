@@ -125,6 +125,10 @@ pub struct RasterLayer {
     /// Разрешено ли поворачивать растр при перетаскивании квадратика
     /// базисной линии в общем режиме привязки (галочка карточки).
     pub baseline_rotate: bool,
+    /// Файл картинки не найден или не читается: слой рисуется плейсхолдером
+    /// и помечается в панели (в файл сцены флаг не записывается — проверяется
+    /// заново при загрузке).
+    pub image_missing: bool,
 }
 
 impl RasterLayer {
@@ -144,6 +148,7 @@ impl RasterLayer {
             baseline: None,
             baseline_scale: true,
             baseline_rotate: true,
+            image_missing: false,
         }
     }
 

@@ -574,6 +574,12 @@ impl Renderer {
         });
     }
 
+    /// Удаляет все GPU-растровые слои (перед пересборкой из документа при
+    /// отмене/повторе или загрузке сцены).
+    pub fn clear_rasters(&mut self) {
+        self.rasters.clear();
+    }
+
     /// Удаляет GPU-ресурсы слоя по индексу документа; `None`, если индекса нет.
     pub fn remove_raster(&mut self, index: usize) -> bool {
         if index < self.rasters.len() {

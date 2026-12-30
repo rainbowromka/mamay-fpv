@@ -122,6 +122,11 @@ export default function RasterCard({
               {expanded ? "▾" : "▸"}
             </span>
             {rowNumber}. {layer.name}
+            {layer.image_missing && (
+              <span className="layer-missing-badge" title={layer.path}>
+                Файл не найден
+              </span>
+            )}
           </span>
           <span className="layer-meta">
             {layerSize(layer)} · прозрачность {transparencyPercent}% · поворот{" "}

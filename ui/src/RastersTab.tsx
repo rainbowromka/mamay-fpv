@@ -2,6 +2,7 @@ import GroupActionsPanel from "./GroupActionsPanel";
 import RasterCard from "./RasterCard";
 import type {
   BaselinePlacementDto,
+  GroupScaleDto,
   RasterEditKind,
   RasterEditModeDto,
   RasterLayerDto,
@@ -11,6 +12,7 @@ type RastersTabProps = {
   showRasters: boolean;
   baselineModeEnabled: boolean;
   groupMoveEnabled: boolean;
+  groupScale: GroupScaleDto | null;
   rasterOpacityEnabled: boolean;
   layers: RasterLayerDto[];
   selected: number | null;
@@ -22,6 +24,8 @@ type RastersTabProps = {
   onShowRastersChange: (visible: boolean) => void;
   onBaselineModeEnabledChange: (enabled: boolean) => void;
   onGroupMoveEnabledChange: (enabled: boolean) => void;
+  onGroupScaleStart: () => void;
+  onGroupScaleApply: (meters: string) => void;
   onBaselineOptionsChange: (index: number, scale: boolean, rotate: boolean) => void;
   onImport: () => void;
   onSelect: (layer: RasterLayerDto) => void;
@@ -38,6 +42,7 @@ export default function RastersTab({
   showRasters,
   baselineModeEnabled,
   groupMoveEnabled,
+  groupScale,
   rasterOpacityEnabled,
   layers,
   selected,
@@ -49,6 +54,8 @@ export default function RastersTab({
   onShowRastersChange,
   onBaselineModeEnabledChange,
   onGroupMoveEnabledChange,
+  onGroupScaleStart,
+  onGroupScaleApply,
   onBaselineOptionsChange,
   onImport,
   onSelect,
@@ -110,8 +117,11 @@ export default function RastersTab({
 
       <GroupActionsPanel
         groupMoveEnabled={groupMoveEnabled}
+        groupScale={groupScale}
         disabled={busy || !engineReady}
         onGroupMoveEnabledChange={onGroupMoveEnabledChange}
+        onGroupScaleStart={onGroupScaleStart}
+        onGroupScaleApply={onGroupScaleApply}
       />
 
       <div className="rasters-header">

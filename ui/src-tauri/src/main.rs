@@ -331,6 +331,23 @@ async fn set_group_move_enabled(
     send_panel_command(state, |reply| EngineCommand::SetGroupMoveEnabled { enabled, reply }).await
 }
 
+/// Начинает указание двух опорных точек для группового масштабирования или
+/// сбрасывает уже указанные точки и начинает заново («Указать заново»).
+#[tauri::command]
+async fn start_group_scale(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::StartGroupScale { reply }).await
+}
+
+/// Применяет групповой масштаб всех растров по двум опорным точкам и введённой
+/// строке расстояния в метрах (допускаются разделители `.` и `,`).
+#[tauri::command]
+async fn apply_group_scale(
+    state: State<'_, EngineState>,
+    meters: String,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::ApplyGroupScale { meters, reply }).await
+}
+
 /// Переставляет растровый слой документа `index` выше (`up = true`) или ниже
 /// (`up = false`) в порядке наложения на сцене и в списке панели.
 #[tauri::command]
@@ -401,6 +418,8 @@ fn main() {
             set_baseline_mode_enabled,
             set_baseline_options,
             set_group_move_enabled,
+            start_group_scale,
+            apply_group_scale,
             move_raster_layer,
             set_raster_layer_opacity,
             set_raster_opacity_enabled
@@ -576,6 +595,7 @@ mod tests {
             raster_opacity_enabled: false,
             edit_mode: None,
             baseline_placement: None,
+            group_scale: None,
         }
     }
 
@@ -589,6 +609,7 @@ mod tests {
         assert_eq!(value["show_rasters"], json!(true));
         assert_eq!(value["baseline_mode_enabled"], json!(false));
         assert_eq!(value["group_move_enabled"], json!(false));
+        assert_eq!(value["group_scale"], Value::Null);
         assert_eq!(value["edit_mode"], Value::Null);
         assert_eq!(value["baseline_placement"], Value::Null);
         let layer = &value["layers"][0];
@@ -616,6 +637,24 @@ mod tests {
         group_move.group_move_enabled = true;
         let value = scene_event_payload(&group_move);
         assert_eq!(value["group_move_enabled"], json!(true));
+
+        let mut group_scale = test_snapshot();
+        group_scale.group_scale = Some(mamay_fpv::panel::GroupScaleDto {
+            pointing: false,
+            has_point_a: true,
+            has_points: true,
+            length_meters: Some(125.5),
+        });
+        let value = scene_event_payload(&group_scale);
+        assert_eq!(
+            value["group_scale"],
+            json!({
+                "pointing": false,
+                "has_point_a": true,
+                "has_points": true,
+                "length_meters": 125.5
+            })
+        );
     }
 
     #[test]

@@ -51,6 +51,17 @@ export type RasterLayerDto = {
   baseline_rotate: boolean;
 };
 
+export type GroupScaleDto = {
+  /** Идёт ли указание точек (вторая точка ещё не поставлена). */
+  pointing: boolean;
+  /** Поставлена ли первая опорная точка. */
+  has_point_a: boolean;
+  /** Поставлены ли обе опорные точки. */
+  has_points: boolean;
+  /** Текущая длина опорного отрезка на сцене в метрах (null без двух точек). */
+  length_meters: number | null;
+};
+
 export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
@@ -66,6 +77,7 @@ export type SceneSnapshot = {
   selected: number | null;
   edit_mode: RasterEditModeDto | null;
   baseline_placement: BaselinePlacementDto | null;
+  group_scale: GroupScaleDto | null;
 };
 
 export type TabId = "surface" | "rasters" | "statuses";

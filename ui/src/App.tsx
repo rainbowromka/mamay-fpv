@@ -55,38 +55,54 @@ export default function App() {
 
     // События, отправленные до подписки, теряются: запрашиваем текущий
     // статус движка и снимок сцены напрямую, дальше живём на push-событиях.
-    invoke("engine_status").then((payload) => {
-      if (!disposed && payload) {
-        setState(toState(payload as EngineEventPayload));
-      }
-    });
-    invoke("scene_snapshot").then((payload) => {
-      if (!disposed && payload) {
-        setSnapshot(payload as SceneSnapshot);
-      }
-    });
+    invoke("engine_status")
+      .then((payload) => {
+        if (!disposed && payload) {
+          setState(toState(payload as EngineEventPayload));
+        }
+      })
+      .catch((error) => {
+        if (!disposed) setActionMessage(`Не удалось получить статус движка: ${String(error)}`);
+      });
+    invoke("scene_snapshot")
+      .then((payload) => {
+        if (!disposed && payload) {
+          setSnapshot(payload as SceneSnapshot);
+        }
+      })
+      .catch((error) => {
+        if (!disposed) setActionMessage(`Не удалось получить снимок сцены: ${String(error)}`);
+      });
 
     listen<EngineEventPayload>("engine-event", (event) => {
       setState(toState(event.payload));
-    }).then((stop) => {
-      if (disposed) {
-        stop();
-      } else {
-        unlistenEngine = stop;
-      }
-    });
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenEngine = stop;
+        }
+      })
+      .catch((error) => {
+        if (!disposed) setActionMessage(`Не удалось подписаться на события движка: ${String(error)}`);
+      });
 
     // Обновления снимка сцены от движка (импорт, выбор, удаление, флаги
     // видимости, горячие клавиши окна сцены).
     listen<SceneSnapshot>("scene-event", (event) => {
       setSnapshot(event.payload);
-    }).then((stop) => {
-      if (disposed) {
-        stop();
-      } else {
-        unlistenScene = stop;
-      }
-    });
+    })
+      .then((stop) => {
+        if (disposed) {
+          stop();
+        } else {
+          unlistenScene = stop;
+        }
+      })
+      .catch((error) => {
+        if (!disposed) setActionMessage(`Не удалось подписаться на изменения сцены: ${String(error)}`);
+      });
 
     // Панель отрисовалась: просим движок создать окно сцены. До этой
     // команды движок живёт без окна и ждёт команд панели.
@@ -141,6 +157,7 @@ export default function App() {
   const showRasters = snapshot?.show_rasters ?? true;
   const baselineModeEnabled = snapshot?.baseline_mode_enabled ?? false;
   const groupMoveEnabled = snapshot?.group_move_enabled ?? false;
+  const groupScale = snapshot?.group_scale ?? null;
   const editMode = snapshot?.edit_mode ?? null;
   const baselinePlacement = snapshot?.baseline_placement ?? null;
   const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
@@ -202,6 +219,7 @@ export default function App() {
           showRasters={showRasters}
           baselineModeEnabled={baselineModeEnabled}
           groupMoveEnabled={groupMoveEnabled}
+          groupScale={groupScale}
           rasterOpacityEnabled={rasterOpacityEnabled}
           layers={layers}
           selected={selected}
@@ -218,6 +236,12 @@ export default function App() {
           }
           onGroupMoveEnabledChange={(enabled) =>
             runCommand(() => invoke("set_group_move_enabled", { enabled }), null)
+          }
+          onGroupScaleStart={() =>
+            runCommand(() => invoke("start_group_scale"), null)
+          }
+          onGroupScaleApply={(meters) =>
+            runCommand(() => invoke("apply_group_scale", { meters }), "Растры отмасштабированы по метрам")
           }
           onBaselineOptionsChange={(index, scale, rotate) =>
             runCommand(

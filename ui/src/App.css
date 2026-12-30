@@ -397,6 +397,64 @@ body {
   color: #b9bec8;
 }
 
+.group-scale-block {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #2a2e37;
+}
+
+.group-scale-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.group-scale-step {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #d8a94a;
+}
+
+.group-scale-length {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #e8eaef;
+}
+
+.group-scale-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.text-input {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid #3a4a5a;
+  border-radius: 5px;
+  background: #14161b;
+  color: #e8eaef;
+  font-size: 13px;
+}
+
+.text-input:focus {
+  outline: none;
+  border-color: #2b5a8c;
+}
+
+.text-input:disabled {
+  opacity: 0.5;
+}
+
+.group-scale-error {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: #e07a76;
+}
+
 .rasters-header {
   margin-top: 14px;
 }

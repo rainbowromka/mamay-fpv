@@ -12,6 +12,7 @@ use std::sync::mpsc;
 use serde::Serialize;
 
 use crate::baseline::BaselineStage;
+use crate::group_transform::GroupScaleSession;
 use crate::raster::RasterError;
 use crate::raster_edit::RasterEditKind;
 use crate::scene::{Rect, SceneDocument};
@@ -77,6 +78,33 @@ pub struct BaselinePlacementDto {
     pub stage: BaselineStage,
 }
 
+/// Состояние группового масштабирования по метрам в снимке: показывает панели,
+/// идёт ли указание точек, поставлены ли точки и какова текущая длина отрезка
+/// на сцене в метрах. `None` в `SceneSnapshot::group_scale` означает, что
+/// сессия масштабирования не активна (маркеры на сцене не рисуются).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct GroupScaleDto {
+    /// Идёт ли постановка точек (вторая точка ещё не поставлена).
+    pub pointing: bool,
+    /// Поставлена ли первая опорная точка.
+    pub has_point_a: bool,
+    /// Поставлены ли обе опорные точки (можно вводить метры и применять).
+    pub has_points: bool,
+    /// Текущая длина опорного отрезка на сцене в метрах (`null` без двух точек).
+    pub length_meters: Option<f32>,
+}
+
+impl From<&GroupScaleSession> for GroupScaleDto {
+    fn from(session: &GroupScaleSession) -> Self {
+        Self {
+            pointing: session.is_pointing(),
+            has_point_a: session.a_world().is_some(),
+            has_points: session.has_points(),
+            length_meters: session.length_meters(),
+        }
+    }
+}
+
 /// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
 /// режим редактирования растра.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -97,16 +125,18 @@ pub struct SceneSnapshot {
     pub selected: Option<usize>,
     pub edit_mode: Option<RasterEditModeDto>,
     pub baseline_placement: Option<BaselinePlacementDto>,
+    pub group_scale: Option<GroupScaleDto>,
 }
 
 impl SceneSnapshot {
-    /// Строит снимок из документа сцены, выбранного индекса документа,
-    /// активного режима редактирования растра и постановки базисной линии.
+    /// Строит снимок из документа сцены, выбранного индекса документа, активных
+    /// режима редактирования растра, постановки базисной линии и группового масштаба.
     pub fn from_document(
         scene: &SceneDocument,
         selected: Option<usize>,
         edit_mode: Option<RasterEditModeDto>,
         baseline_placement: Option<BaselinePlacementDto>,
+        group_scale: Option<GroupScaleDto>,
     ) -> Self {
         let layers = scene
             .raster_layers
@@ -137,6 +167,7 @@ impl SceneSnapshot {
             selected,
             edit_mode,
             baseline_placement,
+            group_scale,
         }
     }
 }
@@ -152,6 +183,8 @@ pub enum PanelError {
     LayerNotVisible { index: usize },
     /// Ошибка загрузки растрового изображения.
     Raster(RasterError),
+    /// Нет двух опорных точек или введённое расстояние в метрах некорректно.
+    InvalidGroupScaleInput,
 }
 
 impl fmt::Display for PanelError {
@@ -167,6 +200,10 @@ impl fmt::Display for PanelError {
                 write!(f, "слой {index} скрыт: сначала включите его видимость")
             }
             Self::Raster(error) => write!(f, "{error}"),
+            Self::InvalidGroupScaleInput => write!(
+                f,
+                "групповой масштаб не применён: укажите две разнесённые точки и введите положительное расстояние в метрах"
+            ),
         }
     }
 }
@@ -212,7 +249,7 @@ mod tests {
         second.rotation = std::f32::consts::FRAC_PI_2;
         scene.add_raster_layer(second);
 
-        let snapshot = SceneSnapshot::from_document(&scene, Some(0), None, None);
+        let snapshot = SceneSnapshot::from_document(&scene, Some(0), None, None, None);
         assert!(snapshot.show_surface);
         assert!(snapshot.show_grid);
         assert!(snapshot.show_rasters);
@@ -242,10 +279,11 @@ mod tests {
     #[test]
     fn snapshot_of_empty_scene_has_no_layers_and_no_selection() {
         let scene = SceneDocument::new();
-        let snapshot = SceneSnapshot::from_document(&scene, None, None, None);
+        let snapshot = SceneSnapshot::from_document(&scene, None, None, None, None);
         assert!(snapshot.layers.is_empty());
         assert_eq!(snapshot.selected, None);
         assert_eq!(snapshot.edit_mode, None);
+        assert_eq!(snapshot.group_scale, None);
     }
 
     #[test]
@@ -259,11 +297,18 @@ mod tests {
         ));
         let edit_mode = Some(RasterEditModeDto { kind: RasterEditKind::Move, layer: 0 });
         let placement = Some(BaselinePlacementDto { layer: 0, stage: BaselineStage::PointB });
+        let scale_session = {
+            let mut session = GroupScaleSession::start();
+            session.click(glam::Vec2::new(-50.0, 0.0), None);
+            session.click(glam::Vec2::new(50.0, 0.0), Some(100.0));
+            GroupScaleDto::from(&session)
+        };
         let value = serde_json::to_value(SceneSnapshot::from_document(
             &scene,
             Some(0),
             edit_mode,
             placement,
+            Some(scale_session),
         ))
         .expect("снимок сериализуется");
         assert_eq!(value["selected"], serde_json::json!(0));
@@ -276,6 +321,15 @@ mod tests {
         assert_eq!(
             value["baseline_placement"],
             serde_json::json!({"layer": 0, "stage": "point_b"})
+        );
+        assert_eq!(
+            value["group_scale"],
+            serde_json::json!({
+                "pointing": false,
+                "has_point_a": true,
+                "has_points": true,
+                "length_meters": 100.0,
+            })
         );
         let layer = &value["layers"][0];
         assert_eq!(layer["index"], serde_json::json!(0));
@@ -290,14 +344,16 @@ mod tests {
         assert!(layer["bounds"]["min_x"].is_number());
         assert!(layer["bounds"]["max_y"].is_number());
 
-        let idle = serde_json::to_value(SceneSnapshot::from_document(&scene, None, None, None)).unwrap();
+        let idle = serde_json::to_value(SceneSnapshot::from_document(&scene, None, None, None, None)).unwrap();
         assert_eq!(idle["edit_mode"], serde_json::Value::Null);
         assert_eq!(idle["baseline_placement"], serde_json::Value::Null);
+        assert_eq!(idle["group_scale"], serde_json::Value::Null);
 
         let mut group_scene = scene.clone();
         group_scene.group_move_enabled = true;
         let group_value = serde_json::to_value(SceneSnapshot::from_document(
             &group_scene,
+            None,
             None,
             None,
             None,
@@ -312,7 +368,7 @@ mod tests {
         let mut scene = SceneDocument::new();
         scene.show_surface = false;
         scene.show_grid = false;
-        let snapshot = SceneSnapshot::from_document(&scene, None, None, None);
+        let snapshot = SceneSnapshot::from_document(&scene, None, None, None, None);
         assert!(!snapshot.show_surface);
         assert!(!snapshot.show_grid);
         let value = serde_json::to_value(&snapshot).expect("снимок сериализуется");
@@ -334,7 +390,7 @@ mod tests {
         scene.show_rasters = false;
         scene.set_raster_layer_visible(0, false);
 
-        let snapshot = SceneSnapshot::from_document(&scene, Some(1), None, None);
+        let snapshot = SceneSnapshot::from_document(&scene, Some(1), None, None, None);
         assert!(!snapshot.show_rasters);
         assert!(snapshot.layers[0].visible);
         assert!(!snapshot.layers[1].visible);
@@ -361,5 +417,7 @@ mod tests {
             details: "нет доступа".to_owned(),
         });
         assert!(raster.to_string().contains("Не удалось прочитать"));
+        let scale_err = PanelError::InvalidGroupScaleInput.to_string();
+        assert!(scale_err.contains("положительное") && scale_err.contains("метрах"));
     }
 }

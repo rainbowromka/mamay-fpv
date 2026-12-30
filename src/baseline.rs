@@ -286,6 +286,27 @@ pub fn overlay_vertices(
     camera: &Camera,
     viewport: (u32, u32),
 ) -> Vec<LineVertex> {
+    overlay_vertices_styled(
+        lines,
+        squares,
+        camera,
+        viewport,
+        BASELINE_COLOR,
+        SQUARE_SIDE_PX,
+    )
+}
+
+/// То же, что [`overlay_vertices`], но с заданным цветом линий/квадратиков и
+/// стороной квадратика в экранных пикселях (используется маркерами группового
+/// масштабирования, чтобы не смешиваться с голубыми базисными линиями).
+pub fn overlay_vertices_styled(
+    lines: &[(Vec2, Vec2)],
+    squares: &[Vec2],
+    camera: &Camera,
+    viewport: (u32, u32),
+    overlay_color: Vec3,
+    square_side_px: f32,
+) -> Vec<LineVertex> {
     let (width, height) = viewport;
     if width == 0 || height == 0 {
         return Vec::new();
@@ -293,7 +314,7 @@ pub fn overlay_vertices(
     let w = width as f32;
     let h = height as f32;
     let aspect = w / h;
-    let color = BASELINE_COLOR.extend(1.0);
+    let color = overlay_color.extend(1.0);
     let mut out = Vec::with_capacity(lines.len() * 2 + squares.len() * 8);
 
     for &(a, b) in lines {
@@ -318,8 +339,8 @@ pub fn overlay_vertices(
             (0.5, 0.5),
             (-0.5, 0.5),
         ] {
-            let ex = sx + dx * SQUARE_SIDE_PX;
-            let ey = sy + dy * SQUARE_SIDE_PX;
+            let ex = sx + dx * square_side_px;
+            let ey = sy + dy * square_side_px;
             let ray = camera.screen_to_ray(aspect, w, h, ex, ey);
             let Some(t) = ray.horizontal_plane_intersection(SURFACE_Z) else {
                 world_corners.clear();

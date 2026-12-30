@@ -17,10 +17,13 @@ use crate::baseline_transform::{
 };
 use crate::camera::{Camera, EditorCameraController, FOV_Y_RADIANS, MoveKey};
 use crate::engine::{EngineCommand, EngineEvent, SceneWindowGeometry};
-use crate::group_transform::GroupMoveDrag;
+use crate::group_transform::{
+    GROUP_SCALE_MARKER_COLOR, GROUP_SCALE_SQUARE_SIDE_PX, GroupMoveDrag, GroupScaleSession,
+    parse_real_meters,
+};
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
 use crate::panel::{
-    BaselinePlacementDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
+    BaselinePlacementDto, GroupScaleDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
 };
 use crate::raster::{self, DecodedImage};
 use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
@@ -316,8 +319,12 @@ pub struct App {
     /// Активный жест группового сдвига всех растров разом (хранится только в
     /// движке и существует, пока зажата ЛКМ в режиме `group_move_enabled`).
     group_move_drag: Option<GroupMoveDrag>,
-    /// Вершины оверлея базисных линий, последний раз загруженные в GPU
-    /// (`None` — буфер ещё не заполнен или пересоздан после сброса окна).
+    /// Сессия группового масштабирования по двум опорным точкам и вводу метров
+    /// (не меняет документ до команды «Применить»).
+    group_scale: Option<GroupScaleSession>,
+    /// Вершины общего линейного оверлея (базисные линии и маркеры группового
+    /// масштаба), последний раз загруженные в GPU (`None` — буфер ещё не заполнен
+    /// или пересоздан после сброса окна).
     baseline_overlay_vertices: Option<Vec<LineVertex>>,
     /// Сообщение о последней ошибке импорта растра (показывается в заголовке).
     status_message: Option<String>,
@@ -558,11 +565,13 @@ impl App {
                 layer: placement.layer,
                 stage: placement.stage(),
             });
+        let group_scale = self.group_scale.as_ref().map(GroupScaleDto::from);
         SceneSnapshot::from_document(
             &self.scene,
             self.selected_layer,
             edit_mode,
             baseline_placement,
+            group_scale,
         )
     }
 
@@ -707,6 +716,7 @@ impl App {
             self.raster_edit = None;
             self.rollback_group_move_drag();
             self.scene.group_move_enabled = false;
+            self.group_scale = None;
             self.selection_state = None;
         } else {
             self.rollback_active_baseline_drag();
@@ -734,10 +744,93 @@ impl App {
             self.rollback_group_move_drag();
         }
         self.scene.group_move_enabled = enabled;
+        if enabled {
+            self.group_scale = None;
+        }
         if let Some(window) = &self.window {
             window.set_cursor(CursorIcon::Default);
         }
         Ok(self.snapshot())
+    }
+
+    /// Начинает новую сессию группового масштабирования (кнопки «Указать две
+    /// точки» или «Указать заново»). Откатывает и выключает остальные режимы
+    /// мыши; документ сцены не меняется.
+    fn start_group_scale(&mut self) -> PanelReply {
+        self.cancel_active_baseline_placement();
+        self.rollback_active_raster_drag();
+        self.raster_edit = None;
+        self.rollback_active_baseline_drag();
+        self.scene.baseline_mode_enabled = false;
+        self.rollback_group_move_drag();
+        self.scene.group_move_enabled = false;
+        self.selection_state = None;
+
+        self.group_scale = Some(GroupScaleSession::start());
+        if let Some(window) = &self.window {
+            window.set_cursor(CursorIcon::Crosshair);
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Применяет групповой масштаб по двум опорным точкам сессии и строке
+    /// расстояния в метрах. При ошибке валидации сцена и точки остаются как были.
+    fn apply_group_scale(&mut self, meters: &str) -> PanelReply {
+        let Some(real_meters) = parse_real_meters(meters) else {
+            return Err(PanelError::InvalidGroupScaleInput);
+        };
+        let applied = {
+            let Some(session) = self.group_scale.as_ref() else {
+                return Err(PanelError::InvalidGroupScaleInput);
+            };
+            session.apply(&mut self.scene.raster_layers, real_meters)
+        };
+        if applied.is_none() {
+            return Err(PanelError::InvalidGroupScaleInput);
+        }
+        self.group_scale = None;
+        self.sync_all_rasters_geometry();
+        if let Some(window) = &self.window {
+            window.set_cursor(CursorIcon::Default);
+        }
+        Ok(self.snapshot())
+    }
+
+    /// Клик ЛКМ в окне сцены при активной сессии группового масштабирования:
+    /// ставит точку 1 или точку 2 (с проверкой минимальной экранной длины).
+    fn begin_group_scale_press(&mut self) -> bool {
+        let Some(session) = self.group_scale.as_ref() else {
+            return false;
+        };
+        if !session.is_pointing() {
+            return true;
+        }
+        let (Some(point_world), Some(renderer)) = (self.cursor_ground_point(), self.renderer.as_ref())
+        else {
+            return true;
+        };
+
+        let camera = renderer.camera();
+        let (vw, vh) = renderer.viewport_size();
+        let w = vw.max(1) as f32;
+        let h = vh.max(1) as f32;
+        let aspect = w / h;
+        let screen_distance_px = session.a_world().and_then(|a| {
+            let (ax, ay) = camera.world_to_screen(aspect, w, h, a.extend(SURFACE_Z))?;
+            let (bx, by) = camera.world_to_screen(aspect, w, h, point_world.extend(SURFACE_Z))?;
+            Some((bx - ax).hypot(by - ay))
+        });
+
+        let still_pointing = {
+            let session = self.group_scale.as_mut().expect("сессия проверена выше");
+            session.click(point_world, screen_distance_px);
+            session.is_pointing()
+        };
+        if let Some(window) = &self.window {
+            window.set_cursor(if still_pointing { CursorIcon::Crosshair } else { CursorIcon::Default });
+        }
+        self.after_scene_mutation();
+        true
     }
 
     /// Задаёт галочки «Масштабировать» и «Поворачивать» в карточке слоя. Если
@@ -798,6 +891,7 @@ impl App {
         if index.is_some() {
             self.scene.baseline_mode_enabled = false;
             self.scene.group_move_enabled = false;
+            self.group_scale = None;
         }
         match index {
             None => {
@@ -855,6 +949,7 @@ impl App {
         self.rollback_active_baseline_drag();
         self.rollback_group_move_drag();
         self.scene.group_move_enabled = false;
+        self.group_scale = None;
         self.raster_edit = None;
         self.selection_state = None;
         match index {
@@ -889,12 +984,20 @@ impl App {
         }
     }
 
-    /// Обработка клавиши `Esc` в окне сцены: сначала постановка базисной линии
-    /// (откат перетаскивания квадратика или выход с восстановлением старой линии),
-    /// затем откат перетаскивания в режиме привязки, затем выход из общего режима
-    /// привязки, откат группового сдвига в жесте или выход из группового режима,
+    /// Обработка клавиши `Esc` в окне сцены: сначала отмена указания/ввода
+    /// группового масштаба или постановки базисной линии, затем откат
+    /// перетаскивания в режиме привязки, выход из общего режима привязки,
+    /// откат группового сдвига в жесте или выход из группового режима,
     /// и в конце — выход из инструмента редактирования растра.
     fn handle_escape(&mut self) {
+        if self.group_scale.is_some() {
+            self.group_scale = None;
+            if let Some(window) = &self.window {
+                window.set_cursor(CursorIcon::Default);
+            }
+            self.after_scene_mutation();
+            return;
+        }
         if let Some(placement) = &mut self.baseline_placement {
             let exit = match self.scene.raster_layers.get_mut(placement.layer) {
                 Some(layer) => placement.escape(layer),
@@ -1137,11 +1240,12 @@ impl App {
         }
     }
 
-    /// Синхронизирует линии и квадратики базисных линий на GPU. Построенные
+    /// Синхронизирует линии и квадратики базисных линий и янтарные опорные
+    /// точки/отрезок группового масштабирования на GPU. Построенные базисные
     /// линии рисуются у видимых растров только при включённой общей галочке
-    /// режима привязки; квадратик точки A активной постановки рисуется всегда.
-    /// Все вершины лежат на `Z = 0` поверх растров. GPU-запись выполняется
-    /// только при изменении набора вершин.
+    /// режима привязки; квадратик точки A постановки и маркеры группового
+    /// масштабирования рисуются, пока их сессии активны. Все вершины лежат на
+    /// `Z = 0` поверх растров. GPU-запись — только при изменении вершин.
     fn sync_baseline_overlay(&mut self) {
         let mut lines = Vec::new();
         let mut squares = Vec::new();
@@ -1168,8 +1272,29 @@ impl App {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        let vertices =
+        let mut vertices =
             baseline::overlay_vertices(&lines, &squares, renderer.camera(), renderer.viewport_size());
+        if let Some(scale) = &self.group_scale {
+            let mut scale_lines = Vec::new();
+            let mut scale_squares = Vec::new();
+            if let (Some(a), Some(b)) = (scale.a_world(), scale.b_world()) {
+                scale_lines.push((a, b));
+            }
+            if let Some(a) = scale.a_world() {
+                scale_squares.push(a);
+            }
+            if let Some(b) = scale.b_world() {
+                scale_squares.push(b);
+            }
+            vertices.extend(baseline::overlay_vertices_styled(
+                &scale_lines,
+                &scale_squares,
+                renderer.camera(),
+                renderer.viewport_size(),
+                GROUP_SCALE_MARKER_COLOR,
+                GROUP_SCALE_SQUARE_SIDE_PX,
+            ));
+        }
         if self.baseline_overlay_vertices.as_ref() != Some(&vertices) {
             renderer.set_baseline_lines(&vertices);
             self.baseline_overlay_vertices = Some(vertices);
@@ -1438,6 +1563,14 @@ impl App {
                 let result = self.set_group_move_enabled(enabled);
                 self.finish_panel_command(reply, result);
             }
+            EngineCommand::StartGroupScale { reply } => {
+                let result = self.start_group_scale();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::ApplyGroupScale { meters, reply } => {
+                let result = self.apply_group_scale(&meters);
+                self.finish_panel_command(reply, result);
+            }
             EngineCommand::MoveRasterLayer { index, up, reply } => {
                 let result = self.move_layer(index, up);
                 self.finish_panel_command(reply, result);
@@ -1596,6 +1729,7 @@ impl ApplicationHandler<EngineCommand> for App {
         self.is_focused = false;
         self.raster_edit = None;
         self.group_move_drag = None;
+        self.group_scale = None;
         // GPU-буферы пересоздадутся при возобновлении: сетку и рамку выбора
         // нужно загрузить заново.
         self.grid_step = None;
@@ -1632,6 +1766,7 @@ impl ApplicationHandler<EngineCommand> for App {
                 self.cancel_active_baseline_placement();
                 self.baseline_drag = None;
                 self.group_move_drag = None;
+                self.group_scale = None;
                 self.grid_step = None;
                 self.grid_anchor = None;
                 self.selection_state = None;
@@ -1740,7 +1875,9 @@ impl ApplicationHandler<EngineCommand> for App {
             } => {
                 if state == ElementState::Pressed {
                     if self.is_focused {
-                        if self.begin_baseline_press() {
+                        if self.group_scale.is_some() {
+                            self.begin_group_scale_press();
+                        } else if self.begin_baseline_press() {
                             if self.baseline_placement.is_some() {
                                 window.set_cursor(CursorIcon::Grabbing);
                             }
@@ -1756,7 +1893,9 @@ impl ApplicationHandler<EngineCommand> for App {
                     self.end_baseline_mode_drag();
                     self.end_raster_drag();
                     self.end_group_move_drag();
-                    let cursor = if self.baseline_placement.is_some() {
+                    let cursor = if self.baseline_placement.is_some()
+                        || self.group_scale.as_ref().is_some_and(GroupScaleSession::is_pointing)
+                    {
                         CursorIcon::Crosshair
                     } else {
                         CursorIcon::Default
@@ -3476,5 +3615,137 @@ mod tests {
         assert_eq!(app.scene.raster_layers[0].center(), before_move[1].center());
         assert_eq!(app.scene.raster_layers[1].center(), before_move[0].center());
         assert!(app.scene.group_move_enabled, "перестановка слоёв вне жеста не выключает режим");
+    }
+
+    #[test]
+    fn group_scale_full_flow_applies_exact_scale_and_clears_points() {
+        use crate::baseline::Baseline;
+        use glam::Vec2;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        for (i, layer) in app.scene.raster_layers.iter_mut().enumerate() {
+            let x = i as f32 * 300.0;
+            layer.bounds = Rect::new(x - 50.0, -25.0, x + 50.0, 25.0);
+            layer.rotation = 0.3 * (i as f32 + 1.0);
+            layer.baseline = Baseline::from_world(layer, Vec2::new(x - 20.0, 0.0), Vec2::new(x + 20.0, 0.0), 1.0);
+        }
+        run_panel(&mut app, |reply| EngineCommand::SetRasterVisible { index: 1, visible: false, reply }).unwrap();
+        let before = app.scene.raster_layers.clone();
+        let baseline_len_before: f32 = {
+            let l = &app.scene.raster_layers[0];
+            let (a, b) = l.baseline.unwrap().world_points(l);
+            (b - a).length()
+        };
+
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        assert_eq!(
+            snapshot.group_scale,
+            Some(GroupScaleDto { pointing: true, has_point_a: false, has_points: false, length_meters: None })
+        );
+        // Применение без двух точек — ошибка, сессия сохраняется.
+        let err = run_panel(&mut app, |reply| EngineCommand::ApplyGroupScale { meters: "200".to_owned(), reply }).unwrap_err();
+        assert_eq!(err, PanelError::InvalidGroupScaleInput);
+        assert!(app.group_scale.is_some());
+
+        // Ставим две точки на отрезок ровно 100 м: (100, 50) — (100, 150), середина (100, 100).
+        app.group_scale.as_mut().unwrap().click(Vec2::new(100.0, 50.0), None);
+        let snap_mid = app.snapshot();
+        assert!(snap_mid.group_scale.unwrap().has_point_a);
+        assert!(!snap_mid.group_scale.unwrap().has_points);
+        assert!(snap_mid.group_scale.unwrap().pointing);
+        assert_eq!(snap_mid.group_scale.unwrap().length_meters, None);
+        app.group_scale.as_mut().unwrap().click(Vec2::new(100.0, 150.0), Some(60.0));
+        let snap_two = app.snapshot();
+        let scale_dto = snap_two.group_scale.unwrap();
+        assert!(!scale_dto.pointing && scale_dto.has_points);
+        assert!((scale_dto.length_meters.unwrap() - 100.0).abs() < 1e-4);
+
+        // Невалидный ввод оставляет точки и не меняет сцену.
+        for bad in ["0", "-12", "abc", "NaN", "inf", ""] {
+            let err = app.apply_group_scale(bad).unwrap_err();
+            assert_eq!(err, PanelError::InvalidGroupScaleInput);
+            assert!(app.group_scale.is_some());
+            assert_eq!(app.scene.raster_layers, before);
+        }
+
+        // Клавиша T на этапе ввода метров работает и не сбрасывает точки.
+        app.toggle_raster_opacity();
+        assert!(app.group_scale.is_some());
+
+        // Ввод с запятой: "200" тоже проверим через запятую — "200,0" м при длине 100 м → k=2.
+        let snapshot = run_panel(&mut app, |reply| EngineCommand::ApplyGroupScale { meters: " 200,0 ".to_owned(), reply }).unwrap();
+        assert_eq!(snapshot.group_scale, None, "после успешного применения сессия и маркеры сбрасываются");
+        assert!(app.group_scale.is_none());
+
+        let mid = Vec2::new(100.0, 100.0);
+        for (after, prev) in app.scene.raster_layers.iter().zip(&before) {
+            assert!((after.center() - (mid + (prev.center() - mid) * 2.0)).length() < 1e-3);
+            assert!((after.half_size() - prev.half_size() * 2.0).length() < 1e-4);
+            assert!((after.rotation - prev.rotation).abs() < 1e-6);
+            assert_eq!(after.baseline, prev.baseline);
+        }
+        let l = &app.scene.raster_layers[0];
+        let (wa, wb) = l.baseline.unwrap().world_points(l);
+        assert!(((wb - wa).length() - baseline_len_before * 2.0).abs() < 1e-2);
+        assert!(!app.scene.raster_layers[1].visible, "скрытый слой масштабирован и остался скрытым");
+    }
+
+    #[test]
+    fn group_scale_escape_and_mutual_exclusion_and_restart() {
+        use glam::Vec2;
+
+        let mut app = App::default();
+        add_test_layers(&mut app, &["а", "б"]);
+        let before = app.scene.raster_layers.clone();
+
+        // Включаем групповой сдвиг — запуск масштаба его выключает.
+        run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+        let s = run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        assert!(s.group_scale.is_some() && !s.group_move_enabled);
+
+        app.group_scale.as_mut().unwrap().click(Vec2::ZERO, None);
+        app.handle_escape();
+        assert!(app.group_scale.is_none(), "Esc с одной поставленной точкой отменяет указание");
+        assert_eq!(app.scene.raster_layers, before);
+
+        // Esc после двух указанных, но неприменённых точек тоже отменяет без изменения сцены.
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        {
+            let session = app.group_scale.as_mut().unwrap();
+            session.click(Vec2::new(0.0, 0.0), None);
+            session.click(Vec2::new(100.0, 0.0), Some(100.0));
+        }
+        assert!(app.snapshot().group_scale.unwrap().has_points);
+        app.handle_escape();
+        assert!(app.group_scale.is_none() && app.snapshot().group_scale.is_none());
+        assert_eq!(app.scene.raster_layers, before);
+
+        // Кнопка «Указать заново» при активной сессии сбрасывает точки и снова включает указание.
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        app.group_scale.as_mut().unwrap().click(Vec2::new(10.0, 10.0), None);
+        let restarted = run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        assert_eq!(restarted.group_scale.map(|g| g.pointing && !g.has_point_a), Some(true));
+
+        // Обратное взаимоисключение: включение других режимов сбрасывает сессию масштаба.
+        run_panel(&mut app, |reply| EngineCommand::SetGroupMoveEnabled { enabled: true, reply }).unwrap();
+        assert!(app.group_scale.is_none());
+
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        run_panel(&mut app, |reply| EngineCommand::SetBaselineModeEnabled { enabled: true, reply }).unwrap();
+        assert!(app.group_scale.is_none());
+
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        run_panel(&mut app, |reply| EngineCommand::SetRasterEditMode { kind: RasterEditKind::Rotate, index: Some(0), reply }).unwrap();
+        assert!(app.group_scale.is_none());
+
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        run_panel(&mut app, |reply| EngineCommand::SetBaselinePlacement { index: Some(1), reply }).unwrap();
+        assert!(app.group_scale.is_none());
+
+        // T во время постановки точек не сбрасывает сессию.
+        run_panel(&mut app, |reply| EngineCommand::StartGroupScale { reply }).unwrap();
+        app.toggle_raster_opacity();
+        assert!(app.group_scale.is_some());
     }
 }

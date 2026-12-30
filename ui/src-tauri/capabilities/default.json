@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Разрешения окна панели для подписки на события движка",
+  "windows": ["main"],
+  "permissions": ["core:event:default"]
+}

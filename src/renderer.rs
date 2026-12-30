@@ -141,6 +141,9 @@ pub struct Renderer {
     baseline_buffer: wgpu::Buffer,
     baseline_vertex_count: u32,
     baseline_buffer_capacity: usize,
+    structural_buffer: wgpu::Buffer,
+    structural_vertex_count: u32,
+    structural_buffer_capacity: usize,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     raster_bind_group_layout: wgpu::BindGroupLayout,
@@ -342,6 +345,14 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let structural_buffer_capacity = 256;
+        let structural_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("structural-lines-buffer"),
+            size: (std::mem::size_of::<LineVertex>() * structural_buffer_capacity) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let aspect = config.width.max(1) as f32 / config.height.max(1) as f32;
         Ok(Self {
             surface,
@@ -366,6 +377,9 @@ impl Renderer {
             baseline_buffer,
             baseline_vertex_count: 0,
             baseline_buffer_capacity,
+            structural_buffer,
+            structural_vertex_count: 0,
+            structural_buffer_capacity,
             uniform_buffer,
             bind_group,
             raster_bind_group_layout,
@@ -495,6 +509,25 @@ impl Renderer {
                 .write_buffer(&self.baseline_buffer, 0, bytemuck::cast_slice(lines));
         }
         self.baseline_vertex_count = lines.len() as u32;
+    }
+
+    /// Загружает вершины структурных линий, квадратиков и предпросмотра; пустой
+    /// срез скрывает их. При превышении ёмкости буфер пересоздаётся.
+    pub fn set_structural_lines(&mut self, lines: &[LineVertex]) {
+        if lines.len() > self.structural_buffer_capacity {
+            self.structural_buffer_capacity = lines.len().next_power_of_two();
+            self.structural_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("structural-lines-buffer"),
+                size: (std::mem::size_of::<LineVertex>() * self.structural_buffer_capacity) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !lines.is_empty() {
+            self.queue
+                .write_buffer(&self.structural_buffer, 0, bytemuck::cast_slice(lines));
+        }
+        self.structural_vertex_count = lines.len() as u32;
     }
 
     /// Предел размера текстуры GPU; изображения больше уменьшаются (см.
@@ -719,6 +752,10 @@ impl Renderer {
             if self.baseline_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.baseline_buffer.slice(..));
                 pass.draw(0..self.baseline_vertex_count, 0..1);
+            }
+            if self.structural_vertex_count > 0 {
+                pass.set_vertex_buffer(0, self.structural_buffer.slice(..));
+                pass.draw(0..self.structural_vertex_count, 0..1);
             }
             if self.marker_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.marker_buffer.slice(..));

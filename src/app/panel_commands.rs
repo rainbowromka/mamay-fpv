@@ -189,6 +189,7 @@ impl App {
         self.raster_edit = None;
         self.group_move_drag = None;
         self.group_scale = None;
+        self.structural_line_draft = None;
         self.history.clear();
         self.scene = loaded;
         self.scene_path = Some(path.to_path_buf());
@@ -265,19 +266,21 @@ impl App {
     /// сетка, видимость растров, полупрозрачность, режимы привязки и сдвига)
     /// не откатываются — восстанавливаются слои и их параметры.
     pub(super) fn undo_operation(&mut self) -> PanelReply {
-        let Some(restored) = self.history.undo(&self.scene) else {
-            return Ok(self.snapshot());
-        };
-        self.restore_history_scene(restored);
+        if let Some(restored) = self.history.undo(&self.scene) {
+            self.restore_history_scene(restored);
+        } else {
+            self.cancel_structural_draft_internal();
+        }
         Ok(self.snapshot())
     }
 
     /// Повтор ранее отменённой операции с растрами (см. [`App::undo_operation`]).
     pub(super) fn redo_operation(&mut self) -> PanelReply {
-        let Some(restored) = self.history.redo(&self.scene) else {
-            return Ok(self.snapshot());
-        };
-        self.restore_history_scene(restored);
+        if let Some(restored) = self.history.redo(&self.scene) {
+            self.restore_history_scene(restored);
+        } else {
+            self.cancel_structural_draft_internal();
+        }
         Ok(self.snapshot())
     }
 
@@ -288,12 +291,14 @@ impl App {
         restored.raster_opacity_enabled = self.scene.raster_opacity_enabled;
         restored.baseline_mode_enabled = self.scene.baseline_mode_enabled;
         restored.group_move_enabled = self.scene.group_move_enabled;
+        restored.show_structural_lines = self.scene.show_structural_lines;
 
         self.baseline_placement = None;
         self.baseline_drag = None;
         self.raster_edit = None;
         self.group_move_drag = None;
         self.group_scale = None;
+        self.structural_line_draft = None;
         self.history.cancel_gesture();
         self.scene = restored;
         self.selected_layer = self.selected_layer.and_then(|index| {
@@ -519,6 +524,26 @@ impl App {
             }
             EngineCommand::Redo { reply } => {
                 let result = self.redo_operation();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetStructuralLinesVisible { visible, reply } => {
+                let result = self.set_structural_lines_visible(visible);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::StartStructuralLine { reply } => {
+                let result = self.start_structural_line_draft();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::CancelStructuralLine { reply } => {
+                let result = self.cancel_structural_line_draft();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SaveStructuralLine { reply } => {
+                let result = self.save_structural_line_draft();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetStructuralLineColor { color, reply } => {
+                let result = self.set_structural_line_draft_color(&color);
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::RequestSnapshot { reply } => {

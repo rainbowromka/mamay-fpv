@@ -27,6 +27,7 @@ use crate::history::History;
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
 use crate::panel::{
     BaselinePlacementDto, GroupScaleDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
+    StructuralLineDraftDto,
 };
 use crate::raster::{self, DecodedImage};
 use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
@@ -35,11 +36,13 @@ use crate::scene::{
     GRID_VIEW_CELLS, RasterLayer, Rect, SURFACE_Z, SceneDocument, raster_swap_pair,
 };
 use crate::scene_io;
+use crate::structural_lines::StructuralLineDraft;
 
 mod helpers;
 mod input;
 mod panel_commands;
 mod raster_modes;
+mod structural_lines;
 #[cfg(test)]
 mod tests;
 
@@ -155,6 +158,11 @@ pub struct App {
     /// масштаба), последний раз загруженные в GPU (`None` — буфер ещё не заполнен
     /// или пересоздан после сброса окна).
     baseline_overlay_vertices: Option<Vec<LineVertex>>,
+    /// Активная сессия рисования структурной линии (черновик живёт только в
+    /// движке и не входит в документ сцены до сохранения).
+    structural_line_draft: Option<StructuralLineDraft>,
+    /// Последние вершины оверлея структурных линий, загруженные в GPU.
+    structural_overlay_vertices: Option<Vec<LineVertex>>,
     /// Сообщение о последней ошибке импорта растра (показывается в заголовке).
     status_message: Option<String>,
     is_occluded: bool,
@@ -347,6 +355,10 @@ impl App {
                 .map(|path| path.display().to_string()),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
+            structural_line_draft: self
+                .structural_line_draft
+                .as_ref()
+                .map(StructuralLineDraftDto::from),
             ..SceneSnapshot::from_document(
                 &self.scene,
                 self.selected_layer,
@@ -420,6 +432,7 @@ impl ApplicationHandler<EngineCommand> for App {
         self.grid_anchor = None;
         self.selection_state = None;
         self.baseline_overlay_vertices = None;
+        self.structural_overlay_vertices = None;
     }
 
     fn window_event(

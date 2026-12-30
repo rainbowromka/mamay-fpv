@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use crate::baseline::Baseline;
 use crate::mesh::{LineVertex, Vertex};
+use crate::structural_lines::StructuralLine;
 
 /// Половина границы сцены по X и Y в метрах: сцена занимает `-2000…2000` м
 /// по обеим осям (4 × 4 км). Центр сцены — начало координат.
@@ -315,8 +316,14 @@ pub struct SceneDocument {
     /// Включён ли режим группового сдвига всех растров разом (кнопка в панели
     /// «Общие действия с растрами»): двигает центры всех слоёв, включая скрытые.
     pub group_move_enabled: bool,
+    /// Показывать ли структурные линии и квадратики их вершин (галочка
+    /// вкладки «Поверхность»). Снятие также скрывает их на сцене.
+    pub show_structural_lines: bool,
     /// Растровые слои в порядке добавления: нижние — раньше в списке.
     pub raster_layers: Vec<RasterLayer>,
+    /// Структурные линии в мировых координатах XY на `SURFACE_Z`: глобальны
+    /// для сцены и не зависят от растровых слоёв.
+    pub structural_lines: Vec<StructuralLine>,
 }
 
 impl Default for SceneDocument {
@@ -337,7 +344,9 @@ impl SceneDocument {
             raster_opacity_enabled: false,
             baseline_mode_enabled: false,
             group_move_enabled: false,
+            show_structural_lines: true,
             raster_layers: Vec::new(),
+            structural_lines: Vec::new(),
         }
     }
 
@@ -730,6 +739,43 @@ mod tests {
         // Неверный индекс отклоняется без изменения документа.
         assert!(!scene.set_raster_layer_visible(5, false));
         assert!(scene.raster_layers[1].visible);
+    }
+
+    #[test]
+    fn structural_lines_default_on_and_do_not_depend_on_raster_operations() {
+        let mut scene = SceneDocument::new();
+        assert!(scene.show_structural_lines);
+        assert!(scene.structural_lines.is_empty());
+
+        let line = StructuralLine {
+            points: vec![Vec2::new(-1500.0, 0.0), Vec2::new(0.0, 200.0), Vec2::new(1500.0, -100.0)],
+            color: crate::structural_lines::DEFAULT_STRUCTURAL_LINE_COLOR,
+        };
+        scene.structural_lines.push(line.clone());
+
+        let mut layer = RasterLayer::new("а".to_owned(), Path::new("a.png").to_path_buf(), 100, 100);
+        layer.rotation = 0.7;
+        scene.add_raster_layer(layer);
+        scene.raster_layers[0].translate(500.0, 300.0);
+        scene.raster_layers[0].set_half_size(Vec2::new(100.0, 80.0));
+        scene.raster_layers[0].rotation = 1.2;
+        scene.set_raster_layer_visible(0, false);
+        scene.show_rasters = false;
+        scene.add_raster_layer(RasterLayer::new("б".to_owned(), Path::new("b.png").to_path_buf(), 100, 100));
+        assert!(scene.move_raster_layer(0, true));
+        let mut removed: Vec<String> = [
+            scene.remove_raster_layer(1),
+            scene.remove_raster_layer(0),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|l| l.name)
+        .collect();
+        removed.sort();
+        assert_eq!(removed, vec!["а".to_owned(), "б".to_owned()]);
+
+        assert_eq!(scene.structural_lines, vec![line]);
+        assert!(scene.show_structural_lines);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::group_transform::GroupScaleSession;
 use crate::raster::RasterError;
 use crate::raster_edit::RasterEditKind;
 use crate::scene::{Rect, SceneDocument};
+use crate::structural_lines::{StructuralLineDraft, color_to_hex};
 
 /// Прямоугольник границ слоя в плоскости XY в метрах.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -107,6 +108,25 @@ impl From<&GroupScaleSession> for GroupScaleDto {
     }
 }
 
+/// Черновик структурной линии в снимке панели: число поставленных точек,
+/// текущий цвет в виде `#rrggbb` и доступность кнопки «Сохранить».
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StructuralLineDraftDto {
+    pub point_count: usize,
+    pub color: String,
+    pub can_save: bool,
+}
+
+impl From<&StructuralLineDraft> for StructuralLineDraftDto {
+    fn from(draft: &StructuralLineDraft) -> Self {
+        Self {
+            point_count: draft.point_count(),
+            color: color_to_hex(draft.color()),
+            can_save: draft.can_finish(),
+        }
+    }
+}
+
 /// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
 /// режим редактирования растра.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -128,6 +148,10 @@ pub struct SceneSnapshot {
     pub edit_mode: Option<RasterEditModeDto>,
     pub baseline_placement: Option<BaselinePlacementDto>,
     pub group_scale: Option<GroupScaleDto>,
+    /// Показывать ли структурные линии (галочка вкладки «Поверхность»).
+    pub show_structural_lines: bool,
+    /// Активный черновик рисования структурной линии (`None` вне режима рисования).
+    pub structural_line_draft: Option<StructuralLineDraftDto>,
     /// Путь к файлу сцены, если сцена уже сохранялась или загружалась.
     pub scene_path: Option<String>,
     pub can_undo: bool,
@@ -175,6 +199,8 @@ impl SceneSnapshot {
             edit_mode,
             baseline_placement,
             group_scale,
+            show_structural_lines: scene.show_structural_lines,
+            structural_line_draft: None,
             scene_path: None,
             can_undo: false,
             can_redo: false,
@@ -197,6 +223,10 @@ pub enum PanelError {
     InvalidGroupScaleInput,
     /// Ошибка сохранения или загрузки файла сцены.
     SceneIo(String),
+    /// Структурные линии скрыты галочкой: рисование новой линии недоступно.
+    StructuralLinesHidden,
+    /// Некорректная строка цвета черновика (ожидается `#rrggbb`).
+    InvalidStructuralLineColor,
 }
 
 impl fmt::Display for PanelError {
@@ -217,6 +247,13 @@ impl fmt::Display for PanelError {
                 "групповой масштаб не применён: укажите две разнесённые точки и введите положительное расстояние в метрах"
             ),
             Self::SceneIo(message) => write!(f, "{message}"),
+            Self::StructuralLinesHidden => write!(
+                f,
+                "структурные линии скрыты: включите «Показывать структурные линии»"
+            ),
+            Self::InvalidStructuralLineColor => {
+                write!(f, "некорректный цвет линии: ожидается формат #rrggbb")
+            }
         }
     }
 }
@@ -368,6 +405,24 @@ mod tests {
         assert_eq!(idle["baseline_placement"], serde_json::Value::Null);
         assert_eq!(idle["group_scale"], serde_json::Value::Null);
 
+        assert_eq!(value["show_structural_lines"], serde_json::json!(true));
+        assert_eq!(value["structural_line_draft"], serde_json::Value::Null);
+
+        let mut draft = StructuralLineDraft::new();
+        let draft_dto = StructuralLineDraftDto::from(&draft);
+        assert_eq!(draft_dto.point_count, 0);
+        assert_eq!(draft_dto.color, "#00e5b0");
+        assert!(!draft_dto.can_save);
+        draft.add_point(glam::Vec2::ZERO, None);
+        draft.add_point(glam::Vec2::new(50.0, 0.0), Some(20.0));
+        let draft_dto = StructuralLineDraftDto::from(&draft);
+        assert_eq!(draft_dto.point_count, 2);
+        assert!(draft_dto.can_save);
+        assert_eq!(
+            serde_json::to_value(&draft_dto).unwrap(),
+            serde_json::json!({"point_count": 2, "color": "#00e5b0", "can_save": true})
+        );
+
         let mut group_scene = scene.clone();
         group_scene.group_move_enabled = true;
         let group_value = serde_json::to_value(SceneSnapshot::from_document(
@@ -431,6 +486,8 @@ mod tests {
         assert!(invalid.contains('7'), "нет индекса: {invalid}");
         let hidden = PanelError::LayerNotVisible { index: 2 }.to_string();
         assert!(hidden.contains('2') && hidden.contains("скрыт"), "текст: {hidden}");
+        assert!(PanelError::StructuralLinesHidden.to_string().contains("Показывать структурные линии"));
+        assert!(PanelError::InvalidStructuralLineColor.to_string().contains("#rrggbb"));
         let raster = PanelError::from(RasterError::Io {
             path: Path::new("x.png").to_path_buf(),
             details: "нет доступа".to_owned(),

@@ -10,11 +10,12 @@
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::baseline::Baseline;
 use crate::scene::{RasterLayer, Rect, SceneDocument};
+use crate::structural_lines::StructuralLine;
 
 pub const SCENE_FORMAT_VERSION: u32 = 1;
 pub const SCENE_FILE_EXTENSION: &str = "json";
@@ -55,7 +56,17 @@ struct SceneFile {
     show_grid: bool,
     show_rasters: bool,
     raster_opacity_enabled: bool,
+    #[serde(default = "default_true")]
+    show_structural_lines: bool,
+    #[serde(default)]
+    structural_lines: Vec<StructuralLineFile>,
     layers: Vec<LayerFile>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StructuralLineFile {
+    points: Vec<[f32; 2]>,
+    color: [f32; 3],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -112,6 +123,15 @@ pub fn save_scene(path: &Path, scene: &SceneDocument) -> Result<(), SceneIoError
         show_grid: scene.show_grid,
         show_rasters: scene.show_rasters,
         raster_opacity_enabled: scene.raster_opacity_enabled,
+        show_structural_lines: scene.show_structural_lines,
+        structural_lines: scene
+            .structural_lines
+            .iter()
+            .map(|line| StructuralLineFile {
+                points: line.points.iter().map(|p| [p.x, p.y]).collect(),
+                color: [line.color.x, line.color.y, line.color.z],
+            })
+            .collect(),
         layers: scene
             .raster_layers
             .iter()
@@ -232,6 +252,8 @@ pub fn load_scene(path: &Path) -> Result<SceneDocument, SceneIoError> {
         });
     }
 
+    let structural_lines = parse_structural_lines(file.structural_lines)?;
+
     Ok(SceneDocument {
         half_extent: file.half_extent,
         show_surface: file.show_surface,
@@ -240,8 +262,43 @@ pub fn load_scene(path: &Path) -> Result<SceneDocument, SceneIoError> {
         raster_opacity_enabled: file.raster_opacity_enabled,
         baseline_mode_enabled: false,
         group_move_enabled: false,
+        show_structural_lines: file.show_structural_lines,
         raster_layers,
+        structural_lines,
     })
+}
+
+/// Проверяет и собирает структурные линии из записей JSON: не меньше 2 конечных
+/// точек на линию и конечный цвет RGB в `0..=1`. При нарушении возвращает
+/// `InvalidData`, не создавая частичный список.
+fn parse_structural_lines(files: Vec<StructuralLineFile>) -> Result<Vec<StructuralLine>, SceneIoError> {
+    let mut lines = Vec::with_capacity(files.len());
+    for (index, file) in files.into_iter().enumerate() {
+        if file.points.len() < 2 {
+            return Err(SceneIoError::InvalidData(format!(
+                "структурная линия {} должна содержать не меньше 2 точек (сейчас {})",
+                index + 1,
+                file.points.len()
+            )));
+        }
+        if !file.points.iter().flatten().all(|v| v.is_finite()) {
+            return Err(SceneIoError::InvalidData(format!(
+                "структурная линия {} содержит неконечные координаты точек",
+                index + 1
+            )));
+        }
+        if !file.color.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)) {
+            return Err(SceneIoError::InvalidData(format!(
+                "структурная линия {} имеет цвет вне диапазона 0..=1",
+                index + 1
+            )));
+        }
+        lines.push(StructuralLine {
+            points: file.points.into_iter().map(|[x, y]| Vec2::new(x, y)).collect(),
+            color: Vec3::new(file.color[0], file.color[1], file.color[2]),
+        });
+    }
+    Ok(lines)
 }
 
 /// Относительный путь от `base_dir` к `target` в стиле `../images/a.png`.
@@ -521,6 +578,98 @@ mod tests {
         save_scene(&scene_path, &scene).unwrap();
         let loaded = load_scene(&scene_path).expect("пустая сцена тоже валидна");
         assert!(loaded.raster_layers.is_empty());
+    }
+
+    #[test]
+    fn structural_lines_roundtrip_and_flag_preserved() {
+        let dir = TempDir::new("sl-roundtrip");
+        let path = dir.0.join("scene.json");
+        for flag in [true, false] {
+            let mut scene = sample_scene();
+            scene.show_structural_lines = flag;
+            scene.structural_lines = vec![
+                StructuralLine {
+                    points: vec![Vec2::new(-1234.5, 678.25), Vec2::new(0.0, -42.0), Vec2::new(1999.0, 100.0)],
+                    color: Vec3::new(0.0, 0.898_039_2, 0.690_196_1),
+                },
+                StructuralLine {
+                    points: vec![Vec2::new(10.0, 20.0), Vec2::new(30.0, 40.0)],
+                    color: Vec3::new(1.0, 0.5, 0.0),
+                },
+            ];
+            save_scene(&path, &scene).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["version"], serde_json::json!(1));
+            assert_eq!(value["show_structural_lines"], serde_json::json!(flag));
+            assert_eq!(value["structural_lines"][0]["points"][1], serde_json::json!([0.0, -42.0]));
+            let loaded = load_scene(&path).unwrap();
+            assert_eq!(loaded.show_structural_lines, flag);
+            assert_eq!(loaded.structural_lines, scene.structural_lines);
+        }
+    }
+
+    #[test]
+    fn old_v1_json_without_structural_fields_loads_with_defaults() {
+        let dir = TempDir::new("sl-old-json");
+        let path = dir.0.join("scene.json");
+        let mut scene = sample_scene();
+        scene.structural_lines.push(StructuralLine {
+            points: vec![Vec2::ZERO, Vec2::ONE],
+            color: Vec3::ONE,
+        });
+        scene.show_structural_lines = false;
+        save_scene(&path, &scene).unwrap();
+
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("structural_lines");
+        obj.remove("show_structural_lines");
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+
+        let loaded = load_scene(&path).expect("старый JSON v1 открывается без ошибок");
+        assert!(loaded.structural_lines.is_empty());
+        assert!(loaded.show_structural_lines, "по умолчанию галочка включена");
+    }
+
+    #[test]
+    fn invalid_structural_lines_rejected_with_invalid_data() {
+        let dir = TempDir::new("sl-invalid");
+        let path = dir.0.join("scene.json");
+        save_scene(&path, &SceneDocument::new()).unwrap();
+        let base: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+        let bad_cases = [
+            serde_json::json!({"points": [], "color": [0.0, 1.0, 0.5]}),
+            serde_json::json!({"points": [[1.0, 2.0]], "color": [0.0, 1.0, 0.5]}),
+            serde_json::json!({"points": [[0.0, 0.0], [1.0, 1.0]], "color": [-0.1, 0.5, 0.5]}),
+            serde_json::json!({"points": [[0.0, 0.0], [1.0, 1.0]], "color": [0.0, 1.2, 0.5]}),
+            serde_json::json!({"points": [[0.0, 0.0], [1.0, 1.0]], "color": [0.0, -2.0, 0.5]}),
+        ];
+        for line in bad_cases {
+            let mut value = base.clone();
+            value["structural_lines"] = serde_json::json!([line]);
+            std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+            assert!(
+                matches!(load_scene(&path), Err(SceneIoError::InvalidData(_))),
+                "некорректная линия должна отклоняться: {line}"
+            );
+        }
+
+        // NaN и бесконечности проверяются на уровне валидатора (JSON их не кодирует).
+        for bad in [
+            StructuralLineFile { points: vec![[f32::NAN, 0.0], [1.0, 1.0]], color: [0.0, 1.0, 0.5] },
+            StructuralLineFile { points: vec![[0.0, 0.0], [f32::INFINITY, 1.0]], color: [0.0, 1.0, 0.5] },
+            StructuralLineFile { points: vec![[0.0, 0.0], [1.0, 1.0]], color: [f32::NEG_INFINITY, 1.0, 0.5] },
+            StructuralLineFile { points: vec![[0.0, 0.0], [1.0, 1.0]], color: [0.0, f32::NAN, 0.5] },
+        ] {
+            assert!(matches!(
+                parse_structural_lines(vec![bad]),
+                Err(SceneIoError::InvalidData(_))
+            ));
+        }
     }
 
     #[test]

@@ -116,6 +116,8 @@ impl App {
                 self.selection_state = None;
                 self.raster_edit = None;
                 self.baseline_overlay_vertices = None;
+                self.structural_overlay_vertices = None;
+                self.structural_line_draft = None;
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
@@ -136,6 +138,8 @@ impl App {
                     }
                     window.set_cursor_visible(true);
                     window.set_cursor(CursorIcon::Default);
+                } else if self.structural_line_draft.is_some() {
+                    window.set_cursor(CursorIcon::Crosshair);
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -193,6 +197,9 @@ impl App {
                         controller.set_boost(pressed);
                     }
                 } else if pressed {
+                    if self.handle_structural_draft_key(code, event.repeat) {
+                        return;
+                    }
                     match code {
                         KeyCode::KeyF
                             if let (Some(controller), Some(renderer)) =
@@ -211,8 +218,12 @@ impl App {
                             );
                         }
                         KeyCode::KeyI => self.import_raster(),
-                        KeyCode::PageDown => self.cycle_selection(1),
-                        KeyCode::PageUp => self.cycle_selection(-1),
+                        KeyCode::PageDown if self.structural_line_draft.is_none() => {
+                            self.cycle_selection(1)
+                        }
+                        KeyCode::PageUp if self.structural_line_draft.is_none() => {
+                            self.cycle_selection(-1)
+                        }
                         KeyCode::Delete => self.delete_selected_layer(),
                         code if is_opacity_toggle_key(code) && !event.repeat => {
                             self.toggle_raster_opacity();
@@ -244,6 +255,8 @@ impl App {
                 }
                 window.set_cursor(if panning {
                     CursorIcon::Grabbing
+                } else if self.structural_line_draft.is_some() {
+                    CursorIcon::Crosshair
                 } else {
                     CursorIcon::Default
                 });
@@ -255,7 +268,9 @@ impl App {
             } => {
                 if state == ElementState::Pressed {
                     if self.is_focused {
-                        if self.group_scale.is_some() {
+                        if self.structural_line_draft.is_some() {
+                            self.begin_structural_line_press();
+                        } else if self.group_scale.is_some() {
                             self.begin_group_scale_press();
                         } else if self.begin_baseline_press() {
                             if self.baseline_placement.is_some() {
@@ -274,6 +289,7 @@ impl App {
                     self.end_raster_drag();
                     self.end_group_move_drag();
                     let cursor = if self.baseline_placement.is_some()
+                        || self.structural_line_draft.is_some()
                         || self
                             .group_scale
                             .as_ref()
@@ -320,6 +336,12 @@ impl App {
                 if !self.is_focused {
                     return;
                 }
+                if self.structural_line_draft.is_some() {
+                    // Движение мыши в рисовании обновляет только предпросмотр
+                    // последнего сегмента (без событий состояния в панель).
+                    window.request_redraw();
+                    return;
+                }
                 if self
                     .baseline_placement
                     .as_ref()
@@ -361,6 +383,7 @@ impl App {
                 self.sync_grid();
                 self.sync_selection();
                 self.sync_baseline_overlay();
+                self.sync_structural_overlay();
 
                 let Some(renderer) = &mut self.renderer else {
                     return;

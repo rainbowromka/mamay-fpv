@@ -64,6 +64,15 @@ export type GroupScaleDto = {
   length_meters: number | null;
 };
 
+export type StructuralLineDraftDto = {
+  /** Число поставленных мировых точек черновика. */
+  point_count: number;
+  /** Текущий цвет черновика в формате `#rrggbb`. */
+  color: string;
+  /** Доступно ли сохранение (не меньше 2 точек). */
+  can_save: boolean;
+};
+
 export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
@@ -80,6 +89,10 @@ export type SceneSnapshot = {
   edit_mode: RasterEditModeDto | null;
   baseline_placement: BaselinePlacementDto | null;
   group_scale: GroupScaleDto | null;
+  /** Показывать ли структурные линии и квадратики их вершин. */
+  show_structural_lines: boolean;
+  /** Черновик рисуемой линии (null вне режима рисования). */
+  structural_line_draft: StructuralLineDraftDto | null;
   /** Путь последнего сохранения/загрузки сцены (null — ещё не сохранялась). */
   scene_path: string | null;
   can_undo: boolean;

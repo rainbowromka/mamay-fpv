@@ -389,6 +389,51 @@ async fn redo_operation(state: State<'_, EngineState>) -> Result<Value, String> 
     send_panel_command(state, |reply| EngineCommand::Redo { reply }).await
 }
 
+/// Включает или выключает отображение структурных линий (при выключении
+/// отменяет активный черновик).
+#[tauri::command]
+async fn set_structural_lines_visible(
+    state: State<'_, EngineState>,
+    visible: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetStructuralLinesVisible {
+        visible,
+        reply,
+    })
+    .await
+}
+
+/// Начинает рисование новой структурной линии.
+#[tauri::command]
+async fn start_structural_line(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::StartStructuralLine { reply }).await
+}
+
+/// Отменяет активный черновик структурной линии (кнопка «Удалить» при рисовании).
+#[tauri::command]
+async fn cancel_structural_line(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::CancelStructuralLine { reply }).await
+}
+
+/// Сохраняет активный черновик структурной линии в документ (кнопка «Сохранить»).
+#[tauri::command]
+async fn save_structural_line(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SaveStructuralLine { reply }).await
+}
+
+/// Задаёт цвет активного черновика структурной линии (`#rrggbb`).
+#[tauri::command]
+async fn set_structural_line_color(
+    state: State<'_, EngineState>,
+    color: String,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetStructuralLineColor {
+        color,
+        reply,
+    })
+    .await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -451,7 +496,12 @@ fn main() {
             save_scene,
             load_scene,
             undo_operation,
-            redo_operation
+            redo_operation,
+            set_structural_lines_visible,
+            start_structural_line,
+            cancel_structural_line,
+            save_structural_line,
+            set_structural_line_color
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -626,6 +676,8 @@ mod tests {
             edit_mode: None,
             baseline_placement: None,
             group_scale: None,
+            show_structural_lines: true,
+            structural_line_draft: None,
             scene_path: None,
             can_undo: false,
             can_redo: false,
@@ -643,6 +695,8 @@ mod tests {
         assert_eq!(value["baseline_mode_enabled"], json!(false));
         assert_eq!(value["group_move_enabled"], json!(false));
         assert_eq!(value["group_scale"], Value::Null);
+        assert_eq!(value["show_structural_lines"], json!(true));
+        assert_eq!(value["structural_line_draft"], Value::Null);
         assert_eq!(value["edit_mode"], Value::Null);
         assert_eq!(value["baseline_placement"], Value::Null);
         assert_eq!(value["scene_path"], Value::Null);
@@ -669,6 +723,21 @@ mod tests {
         });
         let value = scene_event_payload(&active);
         assert_eq!(value["edit_mode"], json!({"kind": "move", "layer": 1}));
+
+        let mut structural_draft = test_snapshot();
+        structural_draft.structural_line_draft = Some(mamay_fpv::panel::StructuralLineDraftDto {
+            point_count: 2,
+            color: "#00e5b0".to_owned(),
+            can_save: true,
+        });
+        let value = scene_event_payload(&structural_draft);
+        assert_eq!(
+            value["structural_line_draft"],
+            json!({"point_count": 2, "color": "#00e5b0", "can_save": true})
+        );
+        let mut hidden = test_snapshot();
+        hidden.show_structural_lines = false;
+        assert_eq!(scene_event_payload(&hidden)["show_structural_lines"], json!(false));
 
         let mut group_move = test_snapshot();
         group_move.group_move_enabled = true;

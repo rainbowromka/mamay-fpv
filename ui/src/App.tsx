@@ -162,6 +162,8 @@ export default function App() {
   const editMode = snapshot?.edit_mode ?? null;
   const baselinePlacement = snapshot?.baseline_placement ?? null;
   const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
+  const showStructuralLines = snapshot?.show_structural_lines ?? true;
+  const structuralLineDraft = snapshot?.structural_line_draft ?? null;
   const engineReady = state.kind === "running";
 
   return (
@@ -211,6 +213,8 @@ export default function App() {
         <SurfaceTab
           showSurface={showSurface}
           showGrid={showGrid}
+          showStructuralLines={showStructuralLines}
+          structuralLineDraft={structuralLineDraft}
           disabled={busy || !engineReady}
           actionMessage={actionMessage}
           onSurfaceChange={(visible) =>
@@ -218,6 +222,27 @@ export default function App() {
           }
           onGridChange={(visible) =>
             runCommand(() => invoke("set_grid_visible", { visible }), null)
+          }
+          onStructuralLinesShowChange={(visible) =>
+            runCommand(() => invoke("set_structural_lines_visible", { visible }), null)
+          }
+          onStructuralLineStart={() =>
+            runCommand(() => invoke("start_structural_line"), null)
+          }
+          onStructuralLineColorChange={(color) => {
+            invoke("set_structural_line_color", { color })
+              .then((result) => {
+                if (result && typeof result === "object" && "layers" in result) {
+                  setSnapshot(result as SceneSnapshot);
+                }
+              })
+              .catch((error) => setActionMessage(String(error)));
+          }}
+          onStructuralLineSave={() =>
+            runCommand(() => invoke("save_structural_line"), null)
+          }
+          onStructuralLineCancel={() =>
+            runCommand(() => invoke("cancel_structural_line"), null)
           }
         />
       )}

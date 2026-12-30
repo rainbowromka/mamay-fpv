@@ -510,6 +510,41 @@ body {
   color: #e07a76;
 }
 
+.structural-lines-panel {
+  margin-top: 14px;
+  margin-bottom: 0;
+}
+
+.structural-color-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.structural-color-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.structural-color-label input[type="color"] {
+  width: 36px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #3a4a5a;
+  border-radius: 4px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.structural-color-label input[type="color"]:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .rasters-header {
   margin-top: 14px;
 }

@@ -96,6 +96,20 @@ pub enum EngineCommand {
     Undo { reply: ReplySender },
     /// Повторить ранее отменённую операцию редактирования растров.
     Redo { reply: ReplySender },
+    /// Включить или выключить отображение структурных линий (при выключении
+    /// активный черновик отменяется).
+    SetStructuralLinesVisible { visible: bool, reply: ReplySender },
+    /// Начать новый черновик структурной линии (сбрасывает выделение растра и
+    /// выключает с откатом растровые режимы и жесты).
+    StartStructuralLine { reply: ReplySender },
+    /// Отменить активный черновик структурной линии без изменения документа
+    /// и истории (кнопка «Удалить» в подпанели рисования).
+    CancelStructuralLine { reply: ReplySender },
+    /// Сохранить активный черновик при числе точек `>= 2` в документ сцены
+    /// одним шагом истории и завершить рисование.
+    SaveStructuralLine { reply: ReplySender },
+    /// Изменить текущий цвет активного черновика (`color` — строка `#rrggbb`).
+    SetStructuralLineColor { color: String, reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },

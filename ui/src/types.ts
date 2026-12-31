@@ -73,6 +73,13 @@ export type StructuralLineDraftDto = {
   can_save: boolean;
 };
 
+export type StructuralLineContinuationDto = {
+  /** Продолжение от начала линии (true) или от конца (false). */
+  from_start: boolean;
+  /** Сколько точек добавлено в текущем продолжении. */
+  added_count: number;
+};
+
 export type SelectedStructuralLineDto = {
   /** Индекс линии в документе движка. */
   index: number;
@@ -83,6 +90,8 @@ export type SelectedStructuralLineDto = {
   selected_vertex: number | null;
   /** Можно ли удалить вершину (выбрана вершина и останется ≥ 2 точек). */
   can_delete_vertex: boolean;
+  /** Активное продолжение линии (null вне режима продолжения). */
+  continuation: StructuralLineContinuationDto | null;
 };
 
 export type SceneSnapshot = {

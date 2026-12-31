@@ -27,7 +27,7 @@ use crate::history::History;
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
 use crate::panel::{
     BaselinePlacementDto, GroupScaleDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
-    SelectedStructuralLineDto, StructuralLineDraftDto,
+    SelectedStructuralLineDto, StructuralLineContinuationDto, StructuralLineDraftDto,
 };
 use crate::raster::{self, DecodedImage};
 use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
@@ -36,7 +36,9 @@ use crate::scene::{
     GRID_VIEW_CELLS, RasterLayer, Rect, SURFACE_Z, SceneDocument, raster_swap_pair,
 };
 use crate::scene_io;
-use crate::structural_lines::{StructuralLineDraft, StructuralLineDrag};
+use crate::structural_lines::{
+    StructuralLineContinuation, StructuralLineDraft, StructuralLineDrag,
+};
 
 mod helpers;
 mod input;
@@ -171,6 +173,9 @@ pub struct App {
     /// Снимок документа до первой смены цвета в текущем сеансе выделения
     /// линии: серия правок палитрой фиксируется в истории одним шагом.
     line_color_undo_before: Option<SceneDocument>,
+    /// Активная сессия продолжения выделенной структурной линии (точки пишутся
+    /// сразу в документ; `None` вне продолжения).
+    structural_line_continuation: Option<StructuralLineContinuation>,
     /// Последние вершины оверлея структурных линий, загруженные в GPU.
     structural_overlay_vertices: Option<Vec<LineVertex>>,
     /// Сообщение о последней ошибке импорта растра (показывается в заголовке).
@@ -340,7 +345,7 @@ impl App {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
-        self.emit(EngineEvent::SceneChanged(self.snapshot()));
+        self.emit(EngineEvent::SceneChanged(Box::new(self.snapshot())));
     }
 
     /// Текущий снимок сцены для панели: слои документа, выбранный индекс и

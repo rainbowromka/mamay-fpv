@@ -142,7 +142,9 @@ impl App {
                     }
                     window.set_cursor_visible(true);
                     window.set_cursor(CursorIcon::Default);
-                } else if self.structural_line_draft.is_some() {
+                } else if self.structural_line_draft.is_some()
+                    || self.structural_line_continuation.is_some()
+                {
                     window.set_cursor(CursorIcon::Crosshair);
                 }
             }
@@ -262,7 +264,9 @@ impl App {
                 }
                 window.set_cursor(if panning {
                     CursorIcon::Grabbing
-                } else if self.structural_line_draft.is_some() {
+                } else if self.structural_line_draft.is_some()
+                    || self.structural_line_continuation.is_some()
+                {
                     CursorIcon::Crosshair
                 } else {
                     CursorIcon::Default
@@ -277,6 +281,8 @@ impl App {
                     if self.is_focused {
                         if self.structural_line_draft.is_some() {
                             self.begin_structural_line_press();
+                        } else if self.structural_line_continuation.is_some() {
+                            self.begin_structural_continuation_press();
                         } else if self.group_scale.is_some() {
                             self.begin_group_scale_press();
                         } else if !self.begin_structural_line_selection_press() {
@@ -300,6 +306,7 @@ impl App {
                     self.end_group_move_drag();
                     let cursor = if self.baseline_placement.is_some()
                         || self.structural_line_draft.is_some()
+                        || self.structural_line_continuation.is_some()
                         || self
                             .group_scale
                             .as_ref()
@@ -346,9 +353,11 @@ impl App {
                 if !self.is_focused {
                     return;
                 }
-                if self.structural_line_draft.is_some() {
-                    // Движение мыши в рисовании обновляет только предпросмотр
-                    // последнего сегмента (без событий состояния в панель).
+                if self.structural_line_draft.is_some()
+                    || self.structural_line_continuation.is_some()
+                {
+                    // Движение мыши в рисовании/продолжении обновляет только
+                    // предпросмотр сегмента (без событий состояния в панель).
                     window.request_redraw();
                     return;
                 }

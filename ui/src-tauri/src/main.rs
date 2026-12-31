@@ -125,7 +125,7 @@ fn scene_event_payload(snapshot: &SceneSnapshot) -> Value {
 /// последующего запроса React (`scene_snapshot`).
 fn emit_engine_event(handle: &AppHandle, event: &EngineEvent, last_scene: &Arc<Mutex<Option<SceneSnapshot>>>) {
     if let EngineEvent::SceneChanged(snapshot) = event {
-        *last_scene.lock().expect("блокировка снимка сцены") = Some(snapshot.clone());
+        *last_scene.lock().expect("блокировка снимка сцены") = Some(snapshot.as_ref().clone());
         let _ = handle.emit("scene-event", scene_event_payload(snapshot));
         return;
     }
@@ -472,6 +472,27 @@ async fn set_selected_structural_line_color(
     .await
 }
 
+/// Начинает продолжение выделенной структурной линии от начала или от конца.
+#[tauri::command]
+async fn start_structural_line_continuation(
+    state: State<'_, EngineState>,
+    from_start: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::StartStructuralLineContinuation {
+        from_start,
+        reply,
+    })
+    .await
+}
+
+/// Выходит из режима продолжения обратно к выделенной линии, оставляя новые точки.
+#[tauri::command]
+async fn exit_structural_line_continuation(
+    state: State<'_, EngineState>,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::ExitStructuralLineContinuation { reply }).await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -543,7 +564,9 @@ fn main() {
             save_selected_structural_line,
             delete_selected_structural_line,
             delete_selected_structural_vertex,
-            set_selected_structural_line_color
+            set_selected_structural_line_color,
+            start_structural_line_continuation,
+            exit_structural_line_continuation
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -787,10 +810,23 @@ mod tests {
             color: "#ff4400".to_owned(),
             selected_vertex: Some(2),
             can_delete_vertex: true,
+            continuation: None,
         });
         assert_eq!(
             scene_event_payload(&selected_line)["selected_structural_line"],
-            json!({"index": 1, "point_count": 3, "color": "#ff4400", "selected_vertex": 2, "can_delete_vertex": true})
+            json!({"index": 1, "point_count": 3, "color": "#ff4400", "selected_vertex": 2, "can_delete_vertex": true, "continuation": null})
+        );
+        selected_line
+            .selected_structural_line
+            .as_mut()
+            .unwrap()
+            .continuation = Some(mamay_fpv::panel::StructuralLineContinuationDto {
+                from_start: true,
+                added_count: 2,
+            });
+        assert_eq!(
+            scene_event_payload(&selected_line)["selected_structural_line"]["continuation"],
+            json!({"from_start": true, "added_count": 2})
         );
         let mut hidden = test_snapshot();
         hidden.show_structural_lines = false;
@@ -830,7 +866,7 @@ mod tests {
 
     #[test]
     fn engine_event_payload_maps_scene_changed_to_snapshot_json() {
-        let value = engine_event_payload(&EngineEvent::SceneChanged(test_snapshot()));
+        let value = engine_event_payload(&EngineEvent::SceneChanged(Box::new(test_snapshot())));
         assert_eq!(value["selected"], json!(Some(0)));
         assert_eq!(value["layers"].as_array().expect("список слоёв").len(), 1);
     }

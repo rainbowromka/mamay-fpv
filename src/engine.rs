@@ -122,6 +122,12 @@ pub enum EngineCommand {
     DeleteSelectedStructuralVertex { reply: ReplySender },
     /// Изменить цвет выделенной структурной линии на лету (`color` — `#rrggbb`).
     SetSelectedStructuralLineColor { color: String, reply: ReplySender },
+    /// Начать продолжение выделенной структурной линии от начала
+    /// (`from_start = true`) или от конца (`false`).
+    StartStructuralLineContinuation { from_start: bool, reply: ReplySender },
+    /// Выйти из режима продолжения обратно к выделенной линии, сохранив все
+    /// поставленные точки (кнопка «Выйти из продолжения» и первый `Esc`).
+    ExitStructuralLineContinuation { reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },
@@ -155,7 +161,7 @@ pub enum EngineEvent {
     Panicked(String),
     /// Снимок состояния сцены изменился (импорт, выбор, удаление слоя,
     /// горячие клавиши окна сцены): панель обновляет отображаемый список.
-    SceneChanged(SceneSnapshot),
+    SceneChanged(Box<SceneSnapshot>),
 }
 
 /// Результат запуска потока движка: join-хендл потока и приёмник, из

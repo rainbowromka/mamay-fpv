@@ -264,6 +264,12 @@ export default function App() {
           onSelectedStructuralLineDelete={() =>
             runCommand(() => invoke("delete_selected_structural_line"), "Структурная линия удалена")
           }
+          onSelectedStructuralContinuationStart={(fromStart) =>
+            runCommand(() => invoke("start_structural_line_continuation", { fromStart }), null)
+          }
+          onSelectedStructuralContinuationExit={() =>
+            runCommand(() => invoke("exit_structural_line_continuation"), null)
+          }
         />
       )}
 

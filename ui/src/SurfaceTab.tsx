@@ -20,6 +20,8 @@ type SurfaceTabProps = {
   onSelectedStructuralLineSave: () => void;
   onSelectedStructuralVertexDelete: () => void;
   onSelectedStructuralLineDelete: () => void;
+  onSelectedStructuralContinuationStart: (fromStart: boolean) => void;
+  onSelectedStructuralContinuationExit: () => void;
 };
 
 export default function SurfaceTab({
@@ -41,6 +43,8 @@ export default function SurfaceTab({
   onSelectedStructuralLineSave,
   onSelectedStructuralVertexDelete,
   onSelectedStructuralLineDelete,
+  onSelectedStructuralContinuationStart,
+  onSelectedStructuralContinuationExit,
 }: SurfaceTabProps) {
   return (
     <section className="surface-tab">
@@ -84,6 +88,8 @@ export default function SurfaceTab({
         onSelectedSave={onSelectedStructuralLineSave}
         onSelectedDeleteVertex={onSelectedStructuralVertexDelete}
         onSelectedDeleteLine={onSelectedStructuralLineDelete}
+        onSelectedStartContinuation={onSelectedStructuralContinuationStart}
+        onSelectedExitContinuation={onSelectedStructuralContinuationExit}
       />
       {actionMessage && <p className="action-message">{actionMessage}</p>}
     </section>

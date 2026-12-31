@@ -221,6 +221,142 @@ pub struct StructuralLineDrag {
     pub original_points: Vec<Vec2>,
 }
 
+/// Сессия продолжения выделенной структурной линии: точки пишутся сразу в
+/// документ, а `original_len` запоминает длину линии на входе и не даёт
+/// `Backspace` удалять исходные вершины.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructuralLineContinuation {
+    pub from_start: bool,
+    pub original_len: usize,
+}
+
+impl StructuralLineContinuation {
+    pub fn new(from_start: bool, current_len: usize) -> Self {
+        Self {
+            from_start,
+            original_len: current_len,
+        }
+    }
+
+    pub fn added_count(&self, point_count: usize) -> usize {
+        point_count.saturating_sub(self.original_len)
+    }
+
+    /// Активный конец, к которому пристраиваются новые точки и от которого
+    /// рисуется предпросмотр: первая точка при `from_start`, последняя иначе.
+    pub fn active_end(&self, points: &[Vec2]) -> Option<Vec2> {
+        if self.from_start {
+            points.first().copied()
+        } else {
+            points.last().copied()
+        }
+    }
+
+    pub fn insert_point(&self, points: &mut Vec<Vec2>, point: Vec2) {
+        if self.from_start {
+            points.insert(0, point);
+        } else {
+            points.push(point);
+        }
+    }
+
+    /// Удаляет последнюю точку, добавленную в этом продолжении (индекс 0 при
+    /// `from_start`, последний иначе). Исходные `original_len` точек не трогает.
+    pub fn remove_last_added(&self, points: &mut Vec<Vec2>) -> bool {
+        if points.len() <= self.original_len || points.is_empty() {
+            return false;
+        }
+        if self.from_start {
+            points.remove(0);
+        } else {
+            points.pop();
+        }
+        true
+    }
+}
+
+/// Решение для клавиши `Insert` по курсору на выделенной линии.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InsertKeyAction {
+    StartContinuation { from_start: bool },
+    InsertVertex { segment: usize, point: Vec2 },
+}
+
+/// Вычисляет действие `Insert` для точек выделенной линии в экранных пикселях:
+/// сначала зоны 12×12 px первой/последней вершины (ближайшая при пересечении —
+/// продолжение от начала/конца), затем ближайший сегмент в пределах
+/// `SEGMENT_HIT_PX` (вставка спроецированной на отрезок точки курсора `ground`).
+/// Если спроецированная точка на экране ближе `MIN_POINT_DISTANCE_PX` к концу
+/// отрезка, вставка отклоняется.
+pub fn insert_action_for_line(
+    points: &[Vec2],
+    camera: &Camera,
+    viewport: (u32, u32),
+    cursor: (f32, f32),
+    ground: Option<Vec2>,
+) -> Option<InsertKeyAction> {
+    let (width, height) = viewport;
+    if points.len() < 2 || width == 0 || height == 0 || !cursor.0.is_finite() || !cursor.1.is_finite() {
+        return None;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let aspect = w / h;
+    let to_screen = |p: Vec2| camera.world_to_screen(aspect, w, h, p.extend(SURFACE_Z));
+
+    let first_screen = to_screen(points[0])?;
+    let last_screen = to_screen(points[points.len() - 1])?;
+    let mut best_end: Option<(bool, f32)> = None;
+    for (from_start, screen) in [(true, first_screen), (false, last_screen)] {
+        let dx = cursor.0 - screen.0;
+        let dy = cursor.1 - screen.1;
+        if dx.abs() <= HIT_HALF_SIZE_PX && dy.abs() <= HIT_HALF_SIZE_PX {
+            let dist_sq = dx * dx + dy * dy;
+            if best_end.is_none_or(|(_, best)| dist_sq < best) {
+                best_end = Some((from_start, dist_sq));
+            }
+        }
+    }
+    if let Some((from_start, _)) = best_end {
+        return Some(InsertKeyAction::StartContinuation { from_start });
+    }
+
+    let ground = ground.filter(|g| g.is_finite())?;
+    let screens: Vec<Option<(f32, f32)>> =
+        points.iter().map(|&p| to_screen(p)).collect();
+    let mut best_segment: Option<(usize, f32)> = None;
+    for seg_index in 0..points.len() - 1 {
+        let (Some(a_s), Some(b_s)) = (screens[seg_index], screens[seg_index + 1]) else {
+            continue;
+        };
+        let dist = screen_point_segment_distance(cursor, a_s, b_s);
+        if dist <= SEGMENT_HIT_PX && best_segment.is_none_or(|(_, best)| dist < best) {
+            best_segment = Some((seg_index, dist));
+        }
+    }
+    let (segment, _) = best_segment?;
+    let a = points[segment];
+    let b = points[segment + 1];
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-12 {
+        return None;
+    }
+    let t = ((ground - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let projected = a + ab * t;
+    let p_screen = to_screen(projected)?;
+    let (a_s, b_s) = (screens[segment]?, screens[segment + 1]?);
+    let da = (p_screen.0 - a_s.0).hypot(p_screen.1 - a_s.1);
+    let db = (p_screen.0 - b_s.0).hypot(p_screen.1 - b_s.1);
+    if da < MIN_POINT_DISTANCE_PX || db < MIN_POINT_DISTANCE_PX {
+        return None;
+    }
+    Some(InsertKeyAction::InsertVertex {
+        segment,
+        point: projected,
+    })
+}
+
 /// Экранное расстояние от точки `p` до отрезка `a`–`b` в пикселях.
 pub fn screen_point_segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let ab = (b.0 - a.0, b.1 - a.1);
@@ -319,17 +455,20 @@ pub fn overlay_vertices(
     camera: &Camera,
     viewport: (u32, u32),
 ) -> Vec<LineVertex> {
-    overlay_vertices_with_selection(lines, draft, cursor_point, None, camera, viewport)
+    overlay_vertices_with_selection(lines, draft, cursor_point, None, None, camera, viewport)
 }
 
 /// То же, что [`overlay_vertices`], плюс подсветка выделенной линии: сегменты
 /// остаются в цвете `line.color`, её квадратики получают цвет и размер подсветки,
 /// а выбранная вершина — свой контрастный цвет и больший квадратик (рисуется
-/// последней, поверх остальных).
+/// последней, поверх остальных). При `continuation_from_start` (без черновика)
+/// добавляется сегмент предпросмотра от активного конца выделенной линии к
+/// `cursor_point` с альфой `PREVIEW_ALPHA`.
 pub fn overlay_vertices_with_selection(
     lines: &[StructuralLine],
     draft: Option<&StructuralLineDraft>,
     cursor_point: Option<Vec2>,
+    continuation_from_start: Option<bool>,
     selection: Option<StructuralLineHighlight>,
     camera: &Camera,
     viewport: (u32, u32),
@@ -349,6 +488,25 @@ pub fn overlay_vertices_with_selection(
             line.color,
             SQUARE_SIDE_PX,
         ));
+    }
+    if draft.is_none()
+        && let (Some(from_start), Some(sel_index), Some(cursor)) =
+            (continuation_from_start, selected_index, cursor_point)
+        && cursor.is_finite()
+    {
+        let line = &lines[sel_index];
+        let anchor = if from_start {
+            line.points.first().copied()
+        } else {
+            line.points.last().copied()
+        };
+        if let Some(anchor) = anchor
+            && (cursor - anchor).length() > 1e-6
+        {
+            let color = line.color.extend(PREVIEW_ALPHA);
+            out.push(LineVertex::new(anchor.extend(SURFACE_Z), color));
+            out.push(LineVertex::new(cursor.extend(SURFACE_Z), color));
+        }
     }
     if let Some(draft) = draft {
         let segments = segments_between(draft.points());
@@ -769,7 +927,7 @@ mod tests {
             };
             let lines = vec![line0, line1];
             let highlight = StructuralLineHighlight { line: 1, vertex: Some(1) };
-            let out = overlay_vertices_with_selection(&lines, None, Some(Vec2::new(999.0, 999.0)), Some(highlight), &camera, VIEWPORT);
+            let out = overlay_vertices_with_selection(&lines, None, Some(Vec2::new(999.0, 999.0)), None, Some(highlight), &camera, VIEWPORT);
             // Сегменты: line0 2 вершины + line1 4 вершины = 6.
             // Квадратики line0: 16. Два обычных квадратика выделенной: 16. Один выбранный: 8. Итого 46.
             assert_eq!(out.len(), 46, "число вершин оверлея (высота {height})");
@@ -807,6 +965,7 @@ mod tests {
                 &lines,
                 None,
                 None,
+                None,
                 Some(StructuralLineHighlight { line: 1, vertex: None }),
                 &camera,
                 VIEWPORT,
@@ -820,11 +979,148 @@ mod tests {
                 &lines,
                 None,
                 None,
+                None,
                 Some(StructuralLineHighlight { line: 7, vertex: None }),
                 &camera,
                 VIEWPORT,
             );
             assert_eq!(invalid, overlay_vertices(&lines, None, None, &camera, VIEWPORT));
+        }
+    }
+
+    #[test]
+    fn continuation_session_tracks_active_end_and_protects_original_points() {
+        let original = vec![Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)];
+        for from_start in [false, true] {
+            let session = StructuralLineContinuation::new(from_start, original.len());
+            let mut points = original.clone();
+            assert_eq!(session.active_end(&points), Some(if from_start { original[0] } else { original[1] }));
+            assert_eq!(session.added_count(points.len()), 0);
+            assert!(!session.remove_last_added(&mut points), "исходные точки Backspace не удаляет");
+
+            let added_a = if from_start { Vec2::new(-50.0, 20.0) } else { Vec2::new(150.0, 20.0) };
+            let added_b = if from_start { Vec2::new(-90.0, 40.0) } else { Vec2::new(200.0, 40.0) };
+            session.insert_point(&mut points, added_a);
+            session.insert_point(&mut points, added_b);
+            assert_eq!(session.added_count(points.len()), 2);
+            if from_start {
+                assert_eq!(&points[..2], &[added_b, added_a]);
+            } else {
+                assert_eq!(&points[2..], &[added_a, added_b]);
+            }
+
+            assert!(session.remove_last_added(&mut points));
+            assert_eq!(points.len(), 3);
+            assert!(session.remove_last_added(&mut points));
+            assert_eq!(points, original, "обе добавленные точки удалены, исходные на месте");
+            assert!(!session.remove_last_added(&mut points));
+        }
+    }
+
+    #[test]
+    fn insert_action_prefers_end_zones_and_inserts_on_segment_with_min_distance() {
+        for height in [200.0, 3000.0] {
+            let camera = top_down_camera(height);
+            let line = StructuralLine {
+                points: vec![
+                    ground_at_screen(&camera, 400.0, 360.0),
+                    ground_at_screen(&camera, 800.0, 360.0),
+                    ground_at_screen(&camera, 800.0, 560.0),
+                ],
+                color: Vec3::ONE,
+            };
+            let p0 = screen_of(&camera, line.points[0]);
+            let p1 = screen_of(&camera, line.points[1]);
+            let p2 = screen_of(&camera, line.points[2]);
+
+            // В зоне первой/последней вершины (12×12 px) — продолжение.
+            assert_eq!(
+                insert_action_for_line(&line.points, &camera, VIEWPORT, (p0.0 + 5.5, p0.1), None),
+                Some(InsertKeyAction::StartContinuation { from_start: true })
+            );
+            assert_eq!(
+                insert_action_for_line(&line.points, &camera, VIEWPORT, (p2.0 - 5.5, p2.1 + 5.5), None),
+                Some(InsertKeyAction::StartContinuation { from_start: false })
+            );
+
+            // В середине сегмента 0 с небольшим смещением (<6 px): точка ложится на отрезок AB.
+            let mid = (p0.0 + 200.0, p0.1 + 3.0);
+            let ground = ground_at_screen(&camera, mid.0, mid.1);
+            let action = insert_action_for_line(&line.points, &camera, VIEWPORT, mid, Some(ground));
+            let Some(InsertKeyAction::InsertVertex { segment, point }) = action else {
+                panic!("ожидалась вставка в сегмент, получено {action:?}");
+            };
+            assert_eq!(segment, 0);
+            let ab = line.points[1] - line.points[0];
+            let t = (point - line.points[0]).dot(ab) / ab.length_squared();
+            assert!(t > 0.1 && t < 0.9 && (point - (line.points[0] + ab * t)).length() < 1e-3, "точка на отрезке");
+
+            // Далеко от линии — None.
+            assert_eq!(insert_action_for_line(&line.points, &camera, VIEWPORT, (200.0, 100.0), Some(Vec2::ZERO)), None);
+
+            // Близко к концу отрезка (< 10 px на экране от конца проекции) — защита от нулевых звеньев.
+            let near_end_cursor = (p1.0 - 8.0, p1.1 + 2.0);
+            let near_end_ground = ground_at_screen(&camera, near_end_cursor.0, near_end_cursor.1);
+            assert_eq!(
+                insert_action_for_line(&line.points, &camera, VIEWPORT, near_end_cursor, Some(near_end_ground)),
+                None,
+                "ближе 10 px к концу отрезка вставка не делается (высота {height})"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_action_closest_end_wins_when_zones_overlap() {
+        let camera = top_down_camera(500.0);
+        // Соседние точки на экране в пределах 12 px: зоны 12×12 пересекаются.
+        let s_a = (600.0, 360.0);
+        let s_b = (608.0, 360.0);
+        let points = vec![
+            ground_at_screen(&camera, s_a.0, s_a.1),
+            ground_at_screen(&camera, 900.0, 500.0),
+            ground_at_screen(&camera, s_b.0, s_b.1),
+        ];
+        assert_eq!(
+            insert_action_for_line(&points, &camera, VIEWPORT, (606.0, 360.0), None),
+            Some(InsertKeyAction::StartContinuation { from_start: false }),
+            "курсор ближе ко второй точке — продолжение от последней"
+        );
+        assert_eq!(
+            insert_action_for_line(&points, &camera, VIEWPORT, (602.0, 360.0), None),
+            Some(InsertKeyAction::StartContinuation { from_start: true })
+        );
+    }
+
+    #[test]
+    fn continuation_overlay_draws_preview_from_active_end_with_preview_alpha() {
+        let camera = top_down_camera(1500.0);
+        let teal = Vec3::new(0.0, 0.9, 0.7);
+        let line = StructuralLine {
+            points: vec![Vec2::new(-200.0, 0.0), Vec2::new(200.0, 0.0), Vec2::new(300.0, 100.0)],
+            color: teal,
+        };
+        let cursor = Vec2::new(450.0, 200.0);
+        let selection = Some(StructuralLineHighlight { line: 0, vertex: None });
+        for from_start in [false, true] {
+            let out = overlay_vertices_with_selection(
+                std::slice::from_ref(&line),
+                None,
+                Some(cursor),
+                Some(from_start),
+                selection,
+                &camera,
+                VIEWPORT,
+            );
+            // 2 сегмента линии (4) + предпросмотр (2) + 3 квадратика подсветки (24) = 30.
+            assert_eq!(out.len(), 30);
+            assert!((out[4].color[3] - PREVIEW_ALPHA).abs() < 1e-6);
+            assert!((out[4].color[0] - teal.x).abs() < 1e-5);
+            let start = Vec2::new(out[4].position[0], out[4].position[1]);
+            let end = Vec2::new(out[5].position[0], out[5].position[1]);
+            let expected_anchor = if from_start { line.points[0] } else { line.points[2] };
+            assert!((start - expected_anchor).length() < 1e-3, "начало резинки: {start:?}");
+            assert!((end - cursor).length() < 1e-3, "конец резинки: {end:?}");
+            assert!(out.iter().all(|v| v.position[2] == SURFACE_Z));
         }
     }
 }

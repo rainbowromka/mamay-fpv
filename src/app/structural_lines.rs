@@ -31,12 +31,19 @@ impl App {
         let line = self.scene.structural_lines.get(index)?;
         let point_count = line.points.len();
         let selected_vertex = self.selected_structural_vertex.filter(|&v| v < point_count);
+        let continuation = self.structural_line_continuation.map(|session| {
+            StructuralLineContinuationDto {
+                from_start: session.from_start,
+                added_count: session.added_count(point_count),
+            }
+        });
         Some(SelectedStructuralLineDto {
             index,
             point_count,
             color: slines::color_to_hex(line.color),
             selected_vertex,
             can_delete_vertex: selected_vertex.is_some() && point_count > 2,
+            continuation,
         })
     }
 
@@ -47,6 +54,7 @@ impl App {
         self.selected_structural_vertex = None;
         self.structural_line_drag = None;
         self.line_color_undo_before = None;
+        self.structural_line_continuation = None;
     }
 
     fn clear_structural_line_selection_fields(&mut self) {
@@ -54,6 +62,7 @@ impl App {
         self.selected_structural_vertex = None;
         self.structural_line_drag = None;
         self.line_color_undo_before = None;
+        self.structural_line_continuation = None;
     }
 
     /// Записывает накопленную серию смен цвета выделенной линии одним шагом
@@ -110,6 +119,7 @@ impl App {
     /// если событие поглощено и дальше в растровые обработчики идти не нужно.
     pub(super) fn begin_structural_line_selection_press(&mut self) -> bool {
         if self.structural_line_draft.is_some()
+            || self.structural_line_continuation.is_some()
             || !self.scene.show_structural_lines
             || self.has_active_raster_mouse_mode()
         {
@@ -135,6 +145,9 @@ impl App {
         hit: Option<slines::StructuralLineHit>,
         ground: Option<glam::Vec2>,
     ) -> bool {
+        if self.structural_line_continuation.is_some() {
+            return true;
+        }
         let hit = hit.filter(|h| h.line_index() < self.scene.structural_lines.len());
         match hit {
             Some(hit) => {
@@ -254,6 +267,9 @@ impl App {
     /// только если выбрана вершина и остаётся ≥ 2 точек; один шаг истории,
     /// после удаления ни одна вершина не выбрана.
     fn delete_selected_vertex_internal(&mut self) {
+        if self.structural_line_continuation.is_some() {
+            return;
+        }
         self.rollback_structural_line_drag();
         let Some(index) = self
             .selected_structural_line
@@ -316,6 +332,198 @@ impl App {
         Ok(self.snapshot())
     }
 
+    /// Вход в продолжение выделенной линии от начала или от конца. Уже
+    /// поставленные ранее точки не трогаются, `original_len` фиксируется один
+    /// раз на сессию (повторный старт меняет только направление).
+    fn start_structural_line_continuation_internal(&mut self, from_start: bool) -> bool {
+        let Some(index) = self
+            .selected_structural_line
+            .filter(|&i| i < self.scene.structural_lines.len())
+        else {
+            return false;
+        };
+        let point_len = self.scene.structural_lines[index].points.len();
+        if point_len < 2 {
+            return false;
+        }
+        self.rollback_structural_line_drag();
+        self.flush_structural_line_color_history();
+        self.selected_structural_vertex = None;
+        match &mut self.structural_line_continuation {
+            Some(session) => session.from_start = from_start,
+            None => {
+                self.structural_line_continuation =
+                    Some(StructuralLineContinuation::new(from_start, point_len));
+            }
+        }
+        if let Some(window) = &self.window {
+            window.set_cursor(CursorIcon::Crosshair);
+        }
+        true
+    }
+
+    pub(super) fn start_structural_line_continuation(&mut self, from_start: bool) -> PanelReply {
+        if self.scene.show_structural_lines && self.structural_line_draft.is_none() {
+            self.start_structural_line_continuation_internal(from_start);
+        }
+        Ok(self.snapshot())
+    }
+
+    fn exit_structural_line_continuation_internal(&mut self) -> bool {
+        if self.structural_line_continuation.take().is_some() {
+            self.reset_cursor_default();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Выход только из продолжения: точки остаются в документе, линия остаётся
+    /// выделенной, курсор возвращается к обычному.
+    pub(super) fn exit_structural_line_continuation(&mut self) -> PanelReply {
+        self.exit_structural_line_continuation_internal();
+        Ok(self.snapshot())
+    }
+
+    /// Ставит точку продолжения в документ с порогом 10 экранных пикселей от
+    /// активного конца (в том числе для первой добавленной точки). Одна поставленная
+    /// точка — один шаг `History` и синхронизация панели.
+    pub(super) fn add_structural_continuation_point(
+        &mut self,
+        point_world: Option<glam::Vec2>,
+        screen_distance_px: Option<f32>,
+    ) -> bool {
+        let Some(session) = self.structural_line_continuation else {
+            return false;
+        };
+        let Some(index) = self
+            .selected_structural_line
+            .filter(|&i| i < self.scene.structural_lines.len())
+        else {
+            return false;
+        };
+        let Some(point) = point_world.filter(|p| p.is_finite()) else {
+            return false;
+        };
+        if !screen_distance_px.is_some_and(|d| d.is_finite() && d >= slines::MIN_POINT_DISTANCE_PX) {
+            return false;
+        }
+        self.flush_structural_line_color_history();
+        let before = self.scene.clone();
+        session.insert_point(&mut self.scene.structural_lines[index].points, point);
+        self.history.push(before);
+        self.after_scene_mutation();
+        true
+    }
+
+    /// Клик ЛКМ в режиме продолжения: всегда поглощается (не двигает и не
+    /// выбирает существующие вершины/сегменты), ставит точку при пересечении
+    /// луча с `SURFACE_Z` и соблюдении порога 10 px от активного конца.
+    pub(super) fn begin_structural_continuation_press(&mut self) -> bool {
+        let Some(session) = self.structural_line_continuation else {
+            return false;
+        };
+        let point_world = self.cursor_ground_point();
+        let screen_distance = match (
+            self.selected_structural_line
+                .and_then(|i| self.scene.structural_lines.get(i)),
+            self.cursor_position,
+            self.renderer.as_ref(),
+        ) {
+            (Some(line), Some(cursor), Some(renderer)) => session
+                .active_end(&line.points)
+                .and_then(|end| {
+                    slines::screen_distance_px(renderer.camera(), renderer.viewport_size(), end, cursor)
+                }),
+            _ => None,
+        };
+        self.add_structural_continuation_point(point_world, screen_distance);
+        true
+    }
+
+    /// `Backspace` в продолжении: удаляет только добавленные в этой сессии
+    /// точки, не ниже `original_len`; одна удалённая точка — один шаг истории.
+    pub(super) fn remove_last_continuation_point(&mut self) -> bool {
+        let Some(session) = self.structural_line_continuation else {
+            return false;
+        };
+        let Some(index) = self
+            .selected_structural_line
+            .filter(|&i| i < self.scene.structural_lines.len())
+        else {
+            return false;
+        };
+        let before = self.scene.clone();
+        if !session.remove_last_added(&mut self.scene.structural_lines[index].points) {
+            return false;
+        }
+        self.history.push(before);
+        self.after_scene_mutation();
+        true
+    }
+
+    /// Применяет вычисленное действие `Insert` к выделенной линии. Возвращает
+    /// `true`, если режим или документ изменились.
+    pub(super) fn apply_insert_action(&mut self, action: Option<slines::InsertKeyAction>) -> bool {
+        match action {
+            Some(slines::InsertKeyAction::StartContinuation { from_start }) => {
+                self.start_structural_line_continuation_internal(from_start)
+            }
+            Some(slines::InsertKeyAction::InsertVertex { segment, point }) => {
+                if !point.is_finite() {
+                    return false;
+                }
+                let Some(index) = self
+                    .selected_structural_line
+                    .filter(|&i| i < self.scene.structural_lines.len())
+                else {
+                    return false;
+                };
+                if segment + 1 > self.scene.structural_lines[index].points.len() {
+                    return false;
+                }
+                self.flush_structural_line_color_history();
+                let before = self.scene.clone();
+                self.scene.structural_lines[index]
+                    .points
+                    .insert(segment + 1, point);
+                self.history.push(before);
+                self.selected_structural_vertex = None;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Обработчик `Insert` в окне сцены (выделенная линия уже проверена):
+    /// работает только вне продолжения и черновика, считает цель по экранным
+    /// пикселям курсора и лучу на `Z = 0`.
+    pub(super) fn handle_insert_key(&mut self) -> bool {
+        if self.structural_line_continuation.is_some() || self.structural_line_draft.is_some() {
+            return false;
+        }
+        let action = match (
+            self.selected_structural_line,
+            self.renderer.as_ref(),
+            self.cursor_position,
+        ) {
+            (Some(index), Some(renderer), Some(cursor)) => {
+                let ground = self.cursor_ground_point();
+                self.scene.structural_lines.get(index).and_then(|line| {
+                    slines::insert_action_for_line(
+                        &line.points,
+                        renderer.camera(),
+                        renderer.viewport_size(),
+                        cursor,
+                        ground,
+                    )
+                })
+            }
+            _ => None,
+        };
+        self.apply_insert_action(action)
+    }
+
     /// Горячие клавиши окна сцены при выделенной структурной линии (вызывается
     /// после обработчика черновика). Возвращает `true`, если клавиша поглощена
     /// и не должна попасть в общие `Del`/`Esc`/`PageUp`/`PageDown`.
@@ -335,8 +543,12 @@ impl App {
                         self.after_scene_mutation();
                     }
                 } else if !repeat {
-                    self.cancel_structural_line_selection_internal();
-                    self.after_scene_mutation();
+                    if self.exit_structural_line_continuation_internal() {
+                        self.after_scene_mutation();
+                    } else {
+                        self.cancel_structural_line_selection_internal();
+                        self.after_scene_mutation();
+                    }
                 }
                 true
             }
@@ -344,6 +556,18 @@ impl App {
                 if !repeat {
                     self.save_selected_structural_line().ok();
                     self.after_scene_mutation();
+                }
+                true
+            }
+            KeyCode::Insert => {
+                if !repeat && self.handle_insert_key() {
+                    self.after_scene_mutation();
+                }
+                true
+            }
+            KeyCode::Backspace => {
+                if !repeat {
+                    self.remove_last_continuation_point();
                 }
                 true
             }
@@ -504,9 +728,16 @@ impl App {
         if self.renderer.is_none() {
             return;
         }
-        let cursor_point = if self.scene.show_structural_lines && self.structural_line_draft.is_some()
+        let cursor_point = if self.scene.show_structural_lines
+            && (self.structural_line_draft.is_some()
+                || self.structural_line_continuation.is_some())
         {
             self.cursor_ground_point()
+        } else {
+            None
+        };
+        let continuation_from_start = if self.structural_line_draft.is_none() {
+            self.structural_line_continuation.map(|session| session.from_start)
         } else {
             None
         };
@@ -530,6 +761,7 @@ impl App {
                 &self.scene.structural_lines,
                 self.structural_line_draft.as_ref(),
                 cursor_point,
+                continuation_from_start,
                 selection,
                 renderer.camera(),
                 renderer.viewport_size(),
@@ -599,7 +831,7 @@ mod tests {
             .iter()
             .rev()
             .find_map(|e| match e {
-                EngineEvent::SceneChanged(s) => Some(s.clone()),
+                EngineEvent::SceneChanged(s) => Some(s.as_ref().clone()),
                 _ => None,
             })
             .expect("должно быть событие SceneChanged")
@@ -1360,5 +1592,357 @@ mod tests {
         assert!(app.selected_structural_line.is_none());
         assert_eq!(app.snapshot().selected_structural_line, None);
         assert_eq!(app.scene.structural_lines, loaded_scene.structural_lines);
+    }
+
+    #[test]
+    fn insert_vertex_inserts_at_i_plus_1_with_one_history_step_and_clears_vertex() {
+        let (mut app, _log) = app_with_events();
+        let lines = seed_lines(&mut app);
+
+        // Без выделенной линии ни Insert, ни применение действия ничего не меняют.
+        assert!(!app.handle_structural_line_selection_key(KeyCode::Insert, false));
+        assert!(!app.apply_insert_action(Some(slines::InsertKeyAction::InsertVertex {
+            segment: 0,
+            point: Vec2::new(50.0, 0.0),
+        })));
+        assert_eq!(app.scene.structural_lines, lines);
+        assert!(!app.history.can_undo());
+
+        click_line(&mut app, StructuralLineHit::Vertex { line: 0, point: 2 }, lines[0].points[2]);
+        assert_eq!(app.selected_structural_vertex, Some(2));
+
+        let new_point = Vec2::new(140.0, 25.0);
+        assert!(app.handle_structural_line_selection_key(KeyCode::Insert, true), "repeat Insert поглощается");
+        assert_eq!(app.scene.structural_lines[0].points.len(), 3, "repeat Insert не вставляет точку");
+        // Прямое применение решения хит-теста (без окна рендерера в тесте).
+        assert!(app.apply_insert_action(Some(slines::InsertKeyAction::InsertVertex {
+            segment: 1,
+            point: new_point,
+        })));
+        assert_eq!(
+            app.scene.structural_lines[0].points,
+            vec![lines[0].points[0], lines[0].points[1], new_point, lines[0].points[2]],
+            "точка вставлена ровно на позицию segment + 1"
+        );
+        assert_eq!(app.selected_structural_vertex, None, "вставленная вершина не выделяется");
+        assert_eq!(app.snapshot().selected_structural_line.unwrap().selected_vertex, None);
+        assert_eq!(app.scene.structural_lines[1], lines[1]);
+
+        app.undo_operation().unwrap();
+        assert_eq!(app.scene.structural_lines[0].points, lines[0].points, "один Ctrl+Z убирает вставленную точку");
+        app.redo_operation().unwrap();
+        assert_eq!(
+            app.scene.structural_lines[0].points,
+            vec![lines[0].points[0], lines[0].points[1], new_point, lines[0].points[2]]
+        );
+
+        // Вставка после смены цвета фиксирует отложенный шаг цвета отдельно и понятно.
+        assert!(click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0)));
+        app.set_selected_structural_line_color("#112233").unwrap();
+        assert!(app.apply_insert_action(Some(slines::InsertKeyAction::InsertVertex {
+            segment: 0,
+            point: Vec2::new(50.0, 0.0),
+        })));
+        assert!(app.history.can_undo());
+    }
+
+    #[test]
+    fn insert_action_from_geometry_starts_end_continuations_or_inserts() {
+        use crate::camera::Camera;
+        use crate::scene::SURFACE_Z;
+        let camera = Camera::new(Vec3::new(0.0, -1500.0, 1500.0), Vec3::ZERO);
+        let viewport = (1280u32, 720u32);
+        let aspect = viewport.0 as f32 / viewport.1 as f32;
+        let ground_at = |sx: f32, sy: f32| {
+            let ray = camera.screen_to_ray(aspect, viewport.0 as f32, viewport.1 as f32, sx, sy);
+            ray.at(ray.horizontal_plane_intersection(SURFACE_Z).unwrap()).truncate()
+        };
+        let to_screen = |p: Vec2| camera.world_to_screen(aspect, viewport.0 as f32, viewport.1 as f32, p.extend(SURFACE_Z)).unwrap();
+
+        let (mut app, _log) = app_with_events();
+        let line = StructuralLine {
+            points: vec![ground_at(400.0, 360.0), ground_at(800.0, 360.0), ground_at(1000.0, 560.0)],
+            color: Vec3::ONE,
+        };
+        app.scene.structural_lines = vec![line.clone()];
+        // Даже если курсор стоит на другой невыделенной линии, Insert без выделения — no-op.
+        app.scene.structural_lines.push(StructuralLine {
+            points: vec![ground_at(100.0, 100.0), ground_at(150.0, 150.0)],
+            color: Vec3::ONE,
+        });
+        assert!(!app.handle_insert_key());
+        assert!(!app.handle_structural_line_selection_key(KeyCode::Insert, false));
+        assert_eq!(app.scene.structural_lines[0], line);
+
+        click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, line.points[0] + Vec2::new(50.0, 0.0));
+
+        // У первой вершины — продолжение от начала.
+        let s0 = to_screen(line.points[0]);
+        let action = slines::insert_action_for_line(&line.points, &camera, viewport, (s0.0 + 4.0, s0.1), None);
+        assert_eq!(action, Some(slines::InsertKeyAction::StartContinuation { from_start: true }));
+        assert!(app.apply_insert_action(action));
+        let dto = app.snapshot().selected_structural_line.unwrap();
+        assert_eq!(dto.continuation, Some(StructuralLineContinuationDto { from_start: true, added_count: 0 }));
+        assert_eq!(app.selected_structural_vertex, None);
+
+        // Повторный Insert во время продолжения — поглощённый no-op.
+        let count_before = app.scene.structural_lines[0].points.len();
+        assert!(app.handle_structural_line_selection_key(KeyCode::Insert, false));
+        assert_eq!(app.scene.structural_lines[0].points.len(), count_before);
+        assert_eq!(app.structural_line_continuation.unwrap().original_len, count_before);
+
+        // Выход из продолжения и Insert у последней вершины — продолжение от конца.
+        assert!(app.exit_structural_line_continuation_internal());
+        let s_last = to_screen(*line.points.last().unwrap());
+        let action = slines::insert_action_for_line(&line.points, &camera, viewport, (s_last.0, s_last.1 - 3.0), None);
+        assert_eq!(action, Some(slines::InsertKeyAction::StartContinuation { from_start: false }));
+        assert!(app.apply_insert_action(action));
+        assert!(!app.snapshot().selected_structural_line.unwrap().continuation.unwrap().from_start);
+
+        // Продолжение сбрасывается, Insert в середине сегмента 0 вставляет точку между 0 и 1.
+        app.exit_structural_line_continuation_internal();
+        let mid_screen = {
+            let a = to_screen(line.points[0]);
+            let b = to_screen(line.points[1]);
+            ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5)
+        };
+        let ground = ground_at(mid_screen.0, mid_screen.1 + 2.0);
+        let action = slines::insert_action_for_line(&line.points, &camera, viewport, (mid_screen.0, mid_screen.1 + 2.0), Some(ground));
+        assert!(matches!(action, Some(slines::InsertKeyAction::InsertVertex { segment: 0, .. })));
+        assert!(app.apply_insert_action(action));
+        assert_eq!(app.scene.structural_lines[0].points.len(), 4);
+        assert_eq!(app.scene.structural_lines[0].points[3], line.points[2]);
+        assert_eq!(app.selected_structural_vertex, None);
+
+        // Далеко от выделенной линии и у ближнего конца (<10 px) — None.
+        assert_eq!(slines::insert_action_for_line(&line.points, &camera, viewport, (50.0, 50.0), Some(Vec2::ZERO)), None);
+        assert_eq!(slines::insert_action_for_line(&line.points, &camera, viewport, (s_last.0 - 8.0, s_last.1), Some(ground_at(s_last.0 - 8.0, s_last.1))), None);
+    }
+
+    #[test]
+    fn continuation_live_points_threshold_backspace_and_undo_steps() {
+        let (mut app, log) = app_with_events();
+        let lines = seed_lines(&mut app);
+        click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+        app.selected_structural_vertex = Some(1);
+
+        for from_start in [false, true] {
+            app.structural_line_continuation = None;
+            app.selected_structural_line = Some(0);
+            app.scene.structural_lines[0] = lines[0].clone();
+            assert!(app.start_structural_line_continuation(from_start).is_ok());
+            assert!(app.structural_line_continuation.is_some());
+            assert_eq!(app.selected_structural_vertex, None, "старт продолжения сбрасывает выбранную вершину");
+            assert!(!app.history.can_undo(), "сам вход в продолжение не создаёт шаг истории");
+
+            // Порог 10 px от активного конца действует и для первой добавленной точки.
+            let events_before = scene_changed_count(&log);
+            assert!(!app.add_structural_continuation_point(Some(Vec2::new(300.0, 300.0)), Some(9.9)));
+            assert!(!app.add_structural_continuation_point(Some(Vec2::new(300.0, 300.0)), None));
+            assert!(!app.add_structural_continuation_point(Some(Vec2::new(f32::NAN, 0.0)), Some(50.0)));
+            assert_eq!(scene_changed_count(&log), events_before, "близкий клик не шлёт SceneChanged");
+            assert_eq!(app.scene.structural_lines[0].points.len(), 3);
+
+            // Первые точки: от конца в конец, от начала — перед первой.
+            assert!(app.add_structural_continuation_point(Some(Vec2::new(-500.0, 100.0)), Some(10.0)));
+            assert!(app.add_structural_continuation_point(Some(Vec2::new(-800.0, 200.0)), Some(40.0)));
+            let points = &app.scene.structural_lines[0].points;
+            if from_start {
+                assert_eq!(points[0], Vec2::new(-800.0, 200.0));
+                assert_eq!(points[1], Vec2::new(-500.0, 100.0));
+                assert_eq!(&points[2..], &lines[0].points);
+            } else {
+                assert_eq!(points[3], Vec2::new(-500.0, 100.0));
+                assert_eq!(points[4], Vec2::new(-800.0, 200.0));
+                assert_eq!(&points[..3], &lines[0].points);
+            }
+            let dto = app.snapshot().selected_structural_line.unwrap();
+            assert_eq!(dto.point_count, 5);
+            assert_eq!(dto.continuation.unwrap().added_count, 2);
+            assert_eq!(last_snapshot(&log).selected_structural_line.unwrap().point_count, 5);
+            assert!(app.history.can_undo());
+
+            // Backspace через клавиатурный обработчик снимает только новые точки (repeat игнорируется).
+            assert!(app.handle_structural_line_selection_key(KeyCode::Backspace, true));
+            assert_eq!(app.scene.structural_lines[0].points.len(), 5);
+            assert!(app.handle_structural_line_selection_key(KeyCode::Backspace, false));
+            assert_eq!(app.scene.structural_lines[0].points.len(), 4);
+            assert_eq!(app.structural_line_continuation.as_ref().map(|c| c.from_start), Some(from_start));
+            assert!(app.handle_structural_line_selection_key(KeyCode::Backspace, false));
+            assert_eq!(app.scene.structural_lines[0].points, lines[0].points, "исходные точки на месте");
+            // Дальнейший Backspace не ниже original_len, режим остаётся активным.
+            assert!(app.handle_structural_line_selection_key(KeyCode::Backspace, false));
+            assert_eq!(app.scene.structural_lines[0].points, lines[0].points);
+            assert!(app.structural_line_continuation.is_some());
+
+            // Можно ставить новые точки после очистки добавленных.
+            assert!(app.add_structural_continuation_point(Some(Vec2::new(700.0, -300.0)), Some(25.0)));
+            assert_eq!(app.snapshot().selected_structural_line.unwrap().continuation.unwrap().added_count, 1);
+
+            // Del в продолжении поглощается и не удаляет вершины, даже если вершина вдруг выбрана.
+            app.selected_structural_vertex = Some(1);
+            let len_before_del = app.scene.structural_lines[0].points.len();
+            assert!(app.handle_structural_line_selection_key(KeyCode::Delete, false));
+            assert_eq!(app.scene.structural_lines[0].points.len(), len_before_del);
+            app.selected_structural_vertex = None;
+
+            // Ctrl+Z откатывает ровно одну поставленную точку и сбрасывает продолжение/выделение.
+            app.undo_operation().unwrap();
+            assert_eq!(app.scene.structural_lines[0].points, lines[0].points);
+            assert!(app.structural_line_continuation.is_none());
+            assert!(app.selected_structural_line.is_none());
+            app.redo_operation().unwrap();
+            assert_eq!(app.scene.structural_lines[0].points.len(), 4);
+            assert!(app.structural_line_continuation.is_none());
+
+            app.scene.structural_lines[0] = lines[0].clone();
+            app.history = crate::history::History::default();
+        }
+
+        // Вне продолжения Backspace при выделенной линии — поглощённый no-op.
+        click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+        assert!(app.handle_structural_line_selection_key(KeyCode::Backspace, false));
+        assert_eq!(app.scene.structural_lines[0], lines[0]);
+        assert!(!app.history.can_undo());
+    }
+
+    #[test]
+    fn continuation_mouse_never_drags_vertices_and_esc_enter_exit_rules_hold() {
+        let (mut app, log) = app_with_events();
+        let lines = seed_lines(&mut app);
+
+        for from_start in [false, true] {
+            app.scene.structural_lines = lines.clone();
+            click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+            run_cmd(&mut app, |reply| EngineCommand::StartStructuralLineContinuation { from_start, reply }).unwrap();
+            assert!(app.snapshot().selected_structural_line.as_ref().unwrap().continuation.is_some());
+
+            // ЛКМ по существующей вершине/сегменту в продолжении не начинает перетаскивание.
+            assert!(!app.begin_structural_line_selection_press());
+            assert!(app.handle_structural_line_press_hit(
+                Some(StructuralLineHit::Vertex { line: 0, point: 1 }),
+                Some(lines[0].points[1])
+            ));
+            assert!(app.structural_line_drag.is_none());
+            assert_eq!(app.scene.structural_lines[0].points, lines[0].points);
+            assert_eq!(app.snapshot().selected_structural_line.as_ref().unwrap().selected_vertex, None);
+
+            assert!(app.add_structural_continuation_point(Some(Vec2::new(600.0, 300.0)), Some(30.0)));
+            assert!(app.add_structural_continuation_point(Some(Vec2::new(900.0, 500.0)), Some(40.0)));
+            let after_points = app.scene.structural_lines[0].points.clone();
+            assert_ne!(after_points, lines[0].points);
+
+            // Первый Esc выходит только из продолжения (repeat Esc игнорируется).
+            assert!(app.handle_structural_line_selection_key(KeyCode::Escape, true));
+            assert!(app.structural_line_continuation.is_some());
+            assert!(app.handle_structural_line_selection_key(KeyCode::Escape, false));
+            assert!(app.structural_line_continuation.is_none());
+            assert!(app.selected_structural_line.is_some(), "линия остаётся выделенной после первого Esc");
+            assert_eq!(app.snapshot().selected_structural_line.unwrap().continuation, None);
+            assert_eq!(app.scene.structural_lines[0].points, after_points, "точки сохранены после выхода из продолжения");
+
+            // Второй Esc снимает выделение линии.
+            assert!(app.handle_structural_line_selection_key(KeyCode::Escape, false));
+            assert!(app.selected_structural_line.is_none());
+            assert_eq!(app.scene.structural_lines[0].points, after_points);
+
+            // Enter и кнопка «Сохранить»/«Завершить» завершают продолжение и снимают выделение.
+            for via_command in [false, true] {
+                app.scene.structural_lines = lines.clone();
+                click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+                app.start_structural_line_continuation(from_start).unwrap();
+                app.add_structural_continuation_point(Some(Vec2::new(777.0, 333.0)), Some(30.0));
+                let expected_points = app.scene.structural_lines[0].points.clone();
+                if via_command {
+                    let snap = run_cmd(&mut app, |reply| EngineCommand::SaveSelectedStructuralLine { reply }).unwrap();
+                    assert!(snap.selected_structural_line.is_none());
+                } else {
+                    assert!(app.handle_structural_line_selection_key(KeyCode::Enter, false));
+                    assert!(app.selected_structural_line.is_none());
+                }
+                assert!(app.structural_line_continuation.is_none());
+                assert_eq!(app.scene.structural_lines[0].points, expected_points);
+            }
+
+            // Кнопка «Выйти из продолжения» через команду панели — как первый Esc.
+            app.scene.structural_lines = lines.clone();
+            click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+            app.start_structural_line_continuation(true).unwrap();
+            app.add_structural_continuation_point(Some(Vec2::new(-500.0, -200.0)), Some(30.0));
+            let snap = run_cmd(&mut app, |reply| EngineCommand::ExitStructuralLineContinuation { reply }).unwrap();
+            let dto = snap.selected_structural_line.expect("линия остаётся выделенной");
+            assert_eq!(dto.continuation, None);
+            assert_eq!(dto.point_count, 4);
+            assert!(last_snapshot(&log).selected_structural_line.unwrap().continuation.is_none());
+        }
+
+        // Команды старта/выхода без выделенной линии — безопасные no-op.
+        app.cancel_structural_line_selection_internal();
+        let scene_before_noop = app.scene.clone();
+        let undo_before_noop = app.history.can_undo();
+        assert!(run_cmd(&mut app, |reply| EngineCommand::StartStructuralLineContinuation { from_start: true, reply }).unwrap().selected_structural_line.is_none());
+        assert!(run_cmd(&mut app, |reply| EngineCommand::ExitStructuralLineContinuation { reply }).is_ok());
+        assert_eq!(app.scene, scene_before_noop);
+        assert_eq!(app.history.can_undo(), undo_before_noop, "команды вне сессии не создают шагов истории");
+    }
+
+    fn reset_scene_modes_for_continuation(app: &mut App) {
+        app.scene.show_structural_lines = true;
+        app.raster_edit = None;
+        app.baseline_placement = None;
+        app.scene.baseline_mode_enabled = false;
+        app.scene.group_move_enabled = false;
+        app.group_scale = None;
+        app.structural_line_draft = None;
+    }
+
+    #[test]
+    fn continuation_resets_on_draft_raster_modes_visibility_and_load() {
+        let (mut app, _log) = app_with_events();
+        let layer_idx = add_raster(&mut app, "а");
+        add_raster(&mut app, "б");
+        let lines = seed_lines(&mut app);
+
+        for reset_kind in 0..9 {
+            app.scene.structural_lines = lines.clone();
+            app.history = crate::history::History::default();
+            reset_scene_modes_for_continuation(&mut app);
+            click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+            app.start_structural_line_continuation(false).unwrap();
+            assert!(app.add_structural_continuation_point(Some(Vec2::new(500.0, 250.0)), Some(30.0)));
+            let live_points = app.scene.structural_lines[0].points.clone();
+
+            match reset_kind {
+                0 => { app.start_structural_line_draft().unwrap(); }
+                1 => { app.set_raster_edit_mode(RasterEditKind::Move, Some(0)).unwrap(); }
+                2 => { app.set_baseline_placement(Some(0)).unwrap(); }
+                3 => { app.set_baseline_mode_enabled(true).unwrap(); }
+                4 => { app.set_group_move_enabled(true).unwrap(); }
+                5 => { app.start_group_scale().unwrap(); }
+                6 => { app.set_structural_lines_visible(false).unwrap(); }
+                7 => { app.select_layer(Some(layer_idx)).unwrap(); }
+                _ => {
+                    let dir = TempDir::new("sl-cont-load");
+                    let path = dir.0.join("scene.json");
+                    app.save_scene_to_path(&path).unwrap();
+                    app.load_scene_from_path(&path).unwrap();
+                }
+            }
+            assert!(app.structural_line_continuation.is_none(), "сброс {reset_kind} должен выключить продолжение");
+            assert!(app.selected_structural_line.is_none(), "сброс {reset_kind} снимает выделение линии");
+            if reset_kind != 8 {
+                assert_eq!(app.scene.structural_lines[0].points, live_points, "точки, поставленные на лету, не теряются ({reset_kind})");
+            } else {
+                assert_eq!(app.scene.structural_lines[0].points, live_points, "после сохранения и загрузки JSON точки на месте");
+            }
+        }
+
+        // Закрытие окна/сброс для restore_history_scene очищает продолжение.
+        app.scene.structural_lines = lines;
+        click_line(&mut app, StructuralLineHit::Segment { line: 0, segment: 0 }, Vec2::new(50.0, 0.0));
+        app.start_structural_line_continuation(true).unwrap();
+        app.clear_structural_line_selection_for_reset();
+        assert!(app.structural_line_continuation.is_none());
+        assert!(app.selected_structural_line.is_none());
     }
 }

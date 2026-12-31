@@ -572,6 +572,14 @@ impl App {
                 let result = self.set_selected_structural_line_color(&color);
                 self.finish_panel_command(reply, result);
             }
+            EngineCommand::StartStructuralLineContinuation { from_start, reply } => {
+                let result = self.start_structural_line_continuation(from_start);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::ExitStructuralLineContinuation { reply } => {
+                let result = self.exit_structural_line_continuation();
+                self.finish_panel_command(reply, result);
+            }
             EngineCommand::RequestSnapshot { reply } => {
                 let result = Ok(self.snapshot());
                 self.finish_panel_command(reply, result);

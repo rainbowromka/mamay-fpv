@@ -14,6 +14,8 @@ type StructuralLinesPanelProps = {
   onSelectedSave: () => void;
   onSelectedDeleteVertex: () => void;
   onSelectedDeleteLine: () => void;
+  onSelectedStartContinuation: (fromStart: boolean) => void;
+  onSelectedExitContinuation: () => void;
 };
 
 export default function StructuralLinesPanel({
@@ -30,6 +32,8 @@ export default function StructuralLinesPanel({
   onSelectedSave,
   onSelectedDeleteVertex,
   onSelectedDeleteLine,
+  onSelectedStartContinuation,
+  onSelectedExitContinuation,
 }: StructuralLinesPanelProps) {
   const hidden = !showStructuralLines;
 
@@ -70,7 +74,50 @@ export default function StructuralLinesPanel({
               : "Клик ЛКМ вне черновика по сохранённой линии выделяет её для правки."}
           </p>
 
-          {selectedLine !== null && (
+          {selectedLine !== null && selectedLine.continuation !== null && (
+            <div className="structural-selected-card">
+              <h3 className="structural-selected-title">
+                Продолжение {selectedLine.continuation.from_start ? "от начала" : "от конца"} · линия №
+                {selectedLine.index + 1}
+              </h3>
+              <div className="structural-color-row">
+                <span className="layer-meta">Точек: {selectedLine.point_count}</span>
+                <span className="layer-meta">
+                  Добавлено: {selectedLine.continuation.added_count}
+                </span>
+              </div>
+              <div className="raster-card-actions">
+                <button
+                  type="button"
+                  className="button"
+                  disabled={disabled}
+                  title="Завершить продолжение и снять выделение линии (Enter)"
+                  onClick={onSelectedSave}
+                >
+                  Завершить
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={disabled}
+                  title="Выйти только из продолжения к карточке выделенной линии; новые точки остаются (Esc)"
+                  onClick={onSelectedExitContinuation}
+                >
+                  Выйти из продолжения
+                </button>
+              </div>
+              <p className="hint">
+                ЛКМ — поставить точку на Z = 0 (не ближе 10 px к активному концу). Backspace удаляет
+                только добавленные в этом продолжении точки (исходные не трогает). Enter или
+                «Завершить» — закончить и снять выделение. Первый Esc или «Выйти из продолжения» —
+                вернуться к карточке выделенной линии (все поставленные точки остаются), повторный
+                Esc снимает выделение. Цвет и удаление в режиме продолжения скрыты. Камера: ПКМ,
+                СКМ, колесо, WASD/Q/E + Shift, T — прозрачность растров.
+              </p>
+            </div>
+          )}
+
+          {selectedLine !== null && selectedLine.continuation === null && (
             <div className="structural-selected-card">
               <h3 className="structural-selected-title">
                 Выбранная линия №{selectedLine.index + 1}
@@ -122,12 +169,34 @@ export default function StructuralLinesPanel({
                   Удалить
                 </button>
               </div>
+              <div className="raster-card-actions">
+                <button
+                  type="button"
+                  className="button"
+                  disabled={disabled || hidden}
+                  title="Продолжить рисование от первой точки линии"
+                  onClick={() => onSelectedStartContinuation(true)}
+                >
+                  Продолжить от начала
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={disabled || hidden}
+                  title="Продолжить рисование от последней точки линии"
+                  onClick={() => onSelectedStartContinuation(false)}
+                >
+                  Продолжить от конца
+                </button>
+              </div>
               <p className="hint">
                 Правки применяются сразу. Тяните квадратик — двигается вершина, тяните за отрезок —
-                двигается вся линия. Клик по вершине выбирает её: Del — удалить вершину. Enter или
-                «Сохранить» — закрыть линию (снять выделение). Esc — отменить текущее перетаскивание,
-                а вне перетаскивания — снять выделение. «Удалить» удаляет всю линию. Ctrl+Z / Ctrl+Y —
-                отмена и повтор сохранённых шагов. Камера: ПКМ, СКМ, колесо, WASD/Q/E + Shift.
+                двигается вся линия. Клик по вершине выбирает её: Del — удалить вершину. Insert у
+                середины отрезка вставляет вершину, а у первой/последней точки включает продолжение
+                от этого конца. Enter или «Сохранить» — закрыть линию (снять выделение). Esc —
+                отменить текущее перетаскивание, а вне перетаскивания — снять выделение. «Удалить»
+                удаляет всю линию. Ctrl+Z / Ctrl+Y — отмена и повтор. Камера: ПКМ, СКМ, колесо,
+                WASD/Q/E + Shift.
               </p>
             </div>
           )}

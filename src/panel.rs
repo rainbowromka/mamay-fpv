@@ -127,9 +127,17 @@ impl From<&StructuralLineDraft> for StructuralLineDraftDto {
     }
 }
 
+/// Активное продолжение выделенной линии в снимке панели: направление и число
+/// точек, добавленных в текущей сессии продолжения.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct StructuralLineContinuationDto {
+    pub from_start: bool,
+    pub added_count: usize,
+}
+
 /// Выделенная структурная линия в снимке панели: индекс в документе, число
-/// точек, текущий цвет `#rrggbb`, выбранная в ней вершина и доступность кнопки
-/// «Удалить вершину».
+/// точек, текущий цвет `#rrggbb`, выбранная в ней вершина, доступность кнопки
+/// «Удалить вершину» и активное продолжение (`None` вне продолжения).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SelectedStructuralLineDto {
     pub index: usize,
@@ -137,6 +145,7 @@ pub struct SelectedStructuralLineDto {
     pub color: String,
     pub selected_vertex: Option<usize>,
     pub can_delete_vertex: bool,
+    pub continuation: Option<StructuralLineContinuationDto>,
 }
 
 /// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
@@ -430,6 +439,7 @@ mod tests {
             color: "#00e5b0".to_owned(),
             selected_vertex: Some(2),
             can_delete_vertex: true,
+            continuation: None,
         };
         assert_eq!(
             serde_json::to_value(&selected_dto).unwrap(),
@@ -439,6 +449,27 @@ mod tests {
                 "color": "#00e5b0",
                 "selected_vertex": 2,
                 "can_delete_vertex": true,
+                "continuation": null,
+            })
+        );
+
+        let continuing_dto = SelectedStructuralLineDto {
+            point_count: 5,
+            continuation: Some(StructuralLineContinuationDto {
+                from_start: true,
+                added_count: 1,
+            }),
+            ..selected_dto
+        };
+        assert_eq!(
+            serde_json::to_value(&continuing_dto).unwrap(),
+            serde_json::json!({
+                "index": 3,
+                "point_count": 5,
+                "color": "#00e5b0",
+                "selected_vertex": 2,
+                "can_delete_vertex": true,
+                "continuation": {"from_start": true, "added_count": 1},
             })
         );
 

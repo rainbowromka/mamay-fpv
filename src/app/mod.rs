@@ -45,6 +45,7 @@ mod input;
 mod panel_commands;
 mod raster_modes;
 mod structural_lines;
+mod terrain;
 #[cfg(test)]
 mod tests;
 
@@ -135,6 +136,11 @@ pub struct App {
     scene: SceneDocument,
     /// Шаг сетки, загруженный в GPU-буфер; `None` — до первой синхронизации.
     grid_step: Option<f32>,
+    /// Сетка поверхности, чья геометрия последний раз загружена в GPU:
+    /// `None` — ещё не синхронизировали с текущим `Renderer`,
+    /// `Some(None)` — в GPU загружен прежний плоский квадрат,
+    /// `Some(Some(arc))` — в GPU загружена эта сетка.
+    uploaded_terrain: Option<Option<std::sync::Arc<crate::terrain::TerrainMesh>>>,
     /// Положение камеры в XY на момент последней постройки сетки:
     /// окно видимости и затухание зависят от дистанции до камеры.
     grid_anchor: Option<glam::Vec2>,
@@ -278,6 +284,8 @@ impl App {
         self.last_frame = Some(Instant::now());
         self.controller = Some(EditorCameraController::from_camera(renderer.camera()));
         self.renderer = Some(renderer);
+        self.uploaded_terrain = None;
+        self.sync_terrain_to_gpu();
         self.rebuild_rasters_gpu();
         self.window = Some(window);
         self.emit(EngineEvent::Started);

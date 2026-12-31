@@ -408,6 +408,7 @@ impl App {
                 self.sync_selection();
                 self.sync_baseline_overlay();
                 self.sync_structural_overlay();
+                self.sync_terrain_to_gpu();
 
                 let Some(renderer) = &mut self.renderer else {
                     return;

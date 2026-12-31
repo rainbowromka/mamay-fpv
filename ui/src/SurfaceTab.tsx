@@ -1,8 +1,17 @@
 import StructuralLinesPanel from "./StructuralLinesPanel";
+import TerrainSurfacePanel from "./TerrainSurfacePanel";
 import type { SelectedStructuralLineDto, StructuralLineDraftDto } from "./types";
 
 type SurfaceTabProps = {
   showSurface: boolean;
+  showWireframe: boolean;
+  surfaceAboveRasters: boolean;
+  surfaceOpacity: number;
+  surfaceGridStep: number;
+  surfaceBuilt: boolean;
+  surfaceDirty: boolean;
+  surfaceVertexCount: number;
+  surfaceTriangleCount: number;
   showGrid: boolean;
   showStructuralLines: boolean;
   structuralLineDraft: StructuralLineDraftDto | null;
@@ -10,6 +19,11 @@ type SurfaceTabProps = {
   disabled: boolean;
   actionMessage: string | null;
   onSurfaceChange: (visible: boolean) => void;
+  onWireframeChange: (visible: boolean) => void;
+  onAboveRastersChange: (above: boolean) => void;
+  onSurfaceOpacityChange: (opacity: number) => void;
+  onSurfaceGridStepChange: (stepText: string) => void;
+  onTerrainBuild: () => void;
   onGridChange: (visible: boolean) => void;
   onStructuralLinesShowChange: (visible: boolean) => void;
   onStructuralLineStart: () => void;
@@ -26,6 +40,14 @@ type SurfaceTabProps = {
 
 export default function SurfaceTab({
   showSurface,
+  showWireframe,
+  surfaceAboveRasters,
+  surfaceOpacity,
+  surfaceGridStep,
+  surfaceBuilt,
+  surfaceDirty,
+  surfaceVertexCount,
+  surfaceTriangleCount,
   showGrid,
   showStructuralLines,
   structuralLineDraft,
@@ -33,6 +55,11 @@ export default function SurfaceTab({
   disabled,
   actionMessage,
   onSurfaceChange,
+  onWireframeChange,
+  onAboveRastersChange,
+  onSurfaceOpacityChange,
+  onSurfaceGridStepChange,
+  onTerrainBuild,
   onGridChange,
   onStructuralLinesShowChange,
   onStructuralLineStart,
@@ -48,30 +75,39 @@ export default function SurfaceTab({
 }: SurfaceTabProps) {
   return (
     <section className="surface-tab">
-      <label className="checkbox-row">
-        <input
-          type="checkbox"
-          checked={showSurface}
-          disabled={disabled}
-          onChange={(event) => onSurfaceChange(event.target.checked)}
-        />
-        <span>Показывать поверхность</span>
-      </label>
-      <p className="hint">
-        Белая плоская поверхность сцены на высоте Z = 0. Отключение скрывает только отрисовку — геометрия сохраняется.
-      </p>
+      <TerrainSurfacePanel
+        showSurface={showSurface}
+        showWireframe={showWireframe}
+        surfaceAboveRasters={surfaceAboveRasters}
+        surfaceOpacity={surfaceOpacity}
+        surfaceGridStep={surfaceGridStep}
+        surfaceBuilt={surfaceBuilt}
+        surfaceDirty={surfaceDirty}
+        vertexCount={surfaceVertexCount}
+        triangleCount={surfaceTriangleCount}
+        disabled={disabled}
+        onSurfaceChange={onSurfaceChange}
+        onWireframeChange={onWireframeChange}
+        onAboveRastersChange={onAboveRastersChange}
+        onOpacityChange={onSurfaceOpacityChange}
+        onStepChange={onSurfaceGridStepChange}
+        onBuild={onTerrainBuild}
+      />
 
-      <label className="checkbox-row">
+      <label
+        className="checkbox-row"
+        title="Горизонтальная координатная сетка XY и цветные оси X, Y, Z на высоте Z = 0"
+      >
         <input
           type="checkbox"
           checked={showGrid}
           disabled={disabled}
           onChange={(event) => onGridChange(event.target.checked)}
         />
-        <span>Показывать сетку</span>
+        <span>Координатная сетка</span>
       </label>
       <p className="hint">
-        Координатная сетка и цветные оси на той же высоте Z = 0. Галочка поверхности на сетку не влияет.
+        Горизонтальные линии координатной сетки и оси, а не треугольная сетка рельефа. Не влияет на каркас «Сетка» выше.
       </p>
 
       <StructuralLinesPanel

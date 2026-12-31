@@ -14,3 +14,4 @@ pub mod renderer;
 pub mod scene;
 pub mod scene_io;
 pub mod structural_lines;
+pub mod terrain;

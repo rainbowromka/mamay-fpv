@@ -207,10 +207,75 @@ async fn delete_raster(state: State<'_, EngineState>, index: usize) -> Result<Va
     send_panel_command(state, |reply| EngineCommand::DeleteRaster { index, reply }).await
 }
 
-/// Включает или выключает отображение поверхности сцены.
+/// Включает или выключает заливку поверхности сцены (галочка «Поверхность»;
+/// движок не даёт снять последнюю из пары «Сетка»/«Поверхность»).
 #[tauri::command]
 async fn set_surface_visible(state: State<'_, EngineState>, visible: bool) -> Result<Value, String> {
     send_panel_command(state, |reply| EngineCommand::SetSurfaceVisible { visible, reply }).await
+}
+
+/// Включает или выключает каркас рёбер построенной сетки (галочка «Сетка»).
+#[tauri::command]
+async fn set_terrain_wireframe_visible(
+    state: State<'_, EngineState>,
+    visible: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetTerrainWireframeVisible {
+        visible,
+        reply,
+    })
+    .await
+}
+
+/// Построить или перестроить треугольную сетку поверхности.
+#[tauri::command]
+async fn build_terrain_surface(state: State<'_, EngineState>) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::BuildTerrainSurface { reply }).await
+}
+
+/// Разбирает строку шага сетки: допускаются точка или запятая в дробной части,
+/// число должно быть конечным и в пределах допустимого шага движка.
+fn parse_surface_step(input: &str) -> Result<f32, String> {
+    let normalized = input.trim().replace(',', ".");
+    let parsed = normalized.parse::<f32>().map_err(|_| {
+        format!("некорректный шаг сетки «{input}»: введите число от 20 до 500 м")
+    })?;
+    if !mamay_fpv::terrain::is_valid_surface_step(parsed) {
+        return Err(format!("шаг сетки {input} вне диапазона: допустимо от 20 до 500 м"));
+    }
+    Ok(parsed)
+}
+
+/// Задаёт шаг построения сетки поверхности (строка из поля ввода панели).
+#[tauri::command]
+async fn set_surface_grid_step(
+    state: State<'_, EngineState>,
+    step: String,
+) -> Result<Value, String> {
+    let step_value = parse_surface_step(&step)?;
+    send_panel_command(state, |reply| EngineCommand::SetSurfaceGridStep {
+        step: step_value,
+        reply,
+    })
+    .await
+}
+
+/// Задаёт порядок наложения заливки поверхности относительно растров.
+#[tauri::command]
+async fn set_surface_above_rasters(
+    state: State<'_, EngineState>,
+    above: bool,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetSurfaceAboveRasters { above, reply }).await
+}
+
+/// Задаёт непрозрачность белой заливки поверхности (`0.0..=1.0`).
+#[tauri::command]
+async fn set_surface_opacity(
+    state: State<'_, EngineState>,
+    opacity: f32,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetSurfaceOpacity { opacity, reply }).await
 }
 
 /// Включает или выключает отображение координатной сетки.
@@ -539,6 +604,11 @@ fn main() {
             select_raster,
             delete_raster,
             set_surface_visible,
+            set_terrain_wireframe_visible,
+            build_terrain_surface,
+            set_surface_grid_step,
+            set_surface_above_rasters,
+            set_surface_opacity,
             set_grid_visible,
             set_rasters_visible,
             set_raster_visible,
@@ -733,6 +803,14 @@ mod tests {
             }],
             selected: Some(0),
             show_surface: true,
+            show_wireframe: false,
+            surface_above_rasters: false,
+            surface_opacity: 1.0,
+            surface_grid_step: 50.0,
+            surface_built: false,
+            surface_dirty: false,
+            surface_vertex_count: 0,
+            surface_triangle_count: 0,
             show_grid: true,
             show_rasters: true,
             baseline_mode_enabled: false,
@@ -811,11 +889,26 @@ mod tests {
             selected_vertex: Some(2),
             can_delete_vertex: true,
             continuation: None,
+            embedded: false,
         });
         assert_eq!(
             scene_event_payload(&selected_line)["selected_structural_line"],
-            json!({"index": 1, "point_count": 3, "color": "#ff4400", "selected_vertex": 2, "can_delete_vertex": true, "continuation": null})
+            json!({"index": 1, "point_count": 3, "color": "#ff4400", "selected_vertex": 2, "can_delete_vertex": true, "continuation": null, "embedded": false})
         );
+        let mut built = test_snapshot();
+        built.show_wireframe = true;
+        built.surface_above_rasters = true;
+        built.surface_opacity = 0.5;
+        built.surface_built = true;
+        built.surface_vertex_count = 6561;
+        built.surface_triangle_count = 12800;
+        let value = scene_event_payload(&built);
+        assert_eq!(value["show_wireframe"], json!(true));
+        assert_eq!(value["surface_above_rasters"], json!(true));
+        assert_eq!(value["surface_opacity"], json!(0.5));
+        assert_eq!(value["surface_built"], json!(true));
+        assert_eq!(value["surface_vertex_count"], json!(6561));
+        assert_eq!(value["surface_triangle_count"], json!(12800));
         selected_line
             .selected_structural_line
             .as_mut()
@@ -854,6 +947,15 @@ mod tests {
                 "length_meters": 125.5
             })
         );
+    }
+
+    #[test]
+    fn surface_step_parser_accepts_valid_and_rejects_bad_input() {
+        assert_eq!(parse_surface_step("50").unwrap(), 50.0);
+        assert_eq!(parse_surface_step(" 25,5 ").unwrap(), 25.5);
+        for bad in ["", "abc", "0", "-10", "10", "500.5", "1000", "NaN", "inf"] {
+            assert!(parse_surface_step(bad).is_err(), "должно быть отклонено: {bad}");
+        }
     }
 
     #[test]

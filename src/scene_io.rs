@@ -257,6 +257,12 @@ pub fn load_scene(path: &Path) -> Result<SceneDocument, SceneIoError> {
     Ok(SceneDocument {
         half_extent: file.half_extent,
         show_surface: file.show_surface,
+        show_wireframe: false,
+        surface_above_rasters: false,
+        surface_opacity: 1.0,
+        surface_grid_step: crate::terrain::DEFAULT_SURFACE_GRID_STEP,
+        terrain: None,
+        embedded_line_indices: Vec::new(),
         show_grid: file.show_grid,
         show_rasters: file.show_rasters,
         raster_opacity_enabled: file.raster_opacity_enabled,

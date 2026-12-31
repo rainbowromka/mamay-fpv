@@ -5,10 +5,12 @@
 /// его данные. XY — плоскость карты, Z — вертикальная ось вверх.
 use glam::{Vec2, Vec3};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::baseline::Baseline;
 use crate::mesh::{LineVertex, Vertex};
 use crate::structural_lines::StructuralLine;
+use crate::terrain::{DEFAULT_SURFACE_GRID_STEP, TerrainMesh, is_valid_surface_step};
 
 /// Половина границы сцены по X и Y в метрах: сцена занимает `-2000…2000` м
 /// по обеим осям (4 × 4 км). Центр сцены — начало координат.
@@ -297,12 +299,28 @@ pub fn raster_swap_pair(index: usize, len: usize, up: bool) -> Option<(usize, us
 }
 
 /// Документ сцены: границы карты, исходное плоское содержимое и слои.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct SceneDocument {
     /// Половина размера сцены по X и Y в метрах.
     pub half_extent: f32,
-    /// Показывать ли белую поверхность сцены.
+    /// Показывать ли заливку поверхности (и прежний белый квадрат до построения
+    /// сетки). Вместе с `show_wireframe` должна быть включена хотя бы одна из двух.
     pub show_surface: bool,
+    /// Показывать ли каркас рёбер построенной треугольной сетки (поверх растров).
+    pub show_wireframe: bool,
+    /// Рисовать ли заливку поверхности поверх растров (`false` — под растрами).
+    pub surface_above_rasters: bool,
+    /// Непрозрачность белой заливки поверхности (`0.0..=1.0`).
+    pub surface_opacity: f32,
+    /// Шаг внутренних узлов триангуляции в метрах (применяется при построении).
+    pub surface_grid_step: f32,
+    /// Построенная треугольная сетка поверхности (`None`, пока не построена).
+    /// Шарится через `Arc` между снимками истории без копирования геометрии.
+    pub terrain: Option<Arc<TerrainMesh>>,
+    /// Индексы встроенных в текущую сетку линий в `structural_lines` (по порядку
+    /// записей `terrain.embedded_lines`). Хранится лёгким списком вне `Arc`,
+    /// чтобы удаление невстроенной линии не клонировало геометрию сетки.
+    pub embedded_line_indices: Vec<usize>,
     /// Показывать ли координатную сетку.
     pub show_grid: bool,
     /// Показывать ли растровые слои целиком (общая видимость слоя растров).
@@ -326,6 +344,32 @@ pub struct SceneDocument {
     pub structural_lines: Vec<StructuralLine>,
 }
 
+impl PartialEq for SceneDocument {
+    fn eq(&self, other: &Self) -> bool {
+        let terrain_eq = match (&self.terrain, &other.terrain) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        self.half_extent == other.half_extent
+            && self.show_surface == other.show_surface
+            && self.show_wireframe == other.show_wireframe
+            && self.surface_above_rasters == other.surface_above_rasters
+            && self.surface_opacity == other.surface_opacity
+            && self.surface_grid_step == other.surface_grid_step
+            && terrain_eq
+            && self.embedded_line_indices == other.embedded_line_indices
+            && self.show_grid == other.show_grid
+            && self.show_rasters == other.show_rasters
+            && self.raster_opacity_enabled == other.raster_opacity_enabled
+            && self.baseline_mode_enabled == other.baseline_mode_enabled
+            && self.group_move_enabled == other.group_move_enabled
+            && self.show_structural_lines == other.show_structural_lines
+            && self.raster_layers == other.raster_layers
+            && self.structural_lines == other.structural_lines
+    }
+}
+
 impl Default for SceneDocument {
     fn default() -> Self {
         Self::new()
@@ -339,6 +383,12 @@ impl SceneDocument {
         Self {
             half_extent: SCENE_HALF_EXTENT,
             show_surface: true,
+            show_wireframe: false,
+            surface_above_rasters: false,
+            surface_opacity: 1.0,
+            surface_grid_step: DEFAULT_SURFACE_GRID_STEP,
+            terrain: None,
+            embedded_line_indices: Vec::new(),
             show_grid: true,
             show_rasters: true,
             raster_opacity_enabled: false,
@@ -348,6 +398,69 @@ impl SceneDocument {
             raster_layers: Vec::new(),
             structural_lines: Vec::new(),
         }
+    }
+
+    /// Встроена ли структурная линия в построенную сетку поверхности.
+    pub fn is_structural_line_embedded(&self, line_index: usize) -> bool {
+        self.terrain.is_some() && self.embedded_line_indices.contains(&line_index)
+    }
+
+    /// Построена ли сетка, но линии или шаг после построения изменились.
+    pub fn is_surface_dirty(&self) -> bool {
+        let Some(t) = &self.terrain else {
+            return false;
+        };
+        t.built_grid_step != self.surface_grid_step
+            || t.built_lines.len() != self.structural_lines.len()
+            || t.built_lines
+                .iter()
+                .zip(&self.structural_lines)
+                .any(|(a, b)| a.points != b.points)
+    }
+
+    /// Задаёт шаг сетки (валидируется диапазоном 20…500 м); невалидный шаг
+    /// не меняет документ (`false`). Сама сетка при этом не перестраивается.
+    pub fn set_surface_grid_step(&mut self, step: f32) -> bool {
+        if !is_valid_surface_step(step) {
+            return false;
+        }
+        self.surface_grid_step = step;
+        true
+    }
+
+    /// Галочка «Сетка» (каркас): снять можно только если включена «Поверхность».
+    pub fn set_surface_wireframe_visible(&mut self, visible: bool) -> bool {
+        if !visible && !self.show_surface {
+            return false;
+        }
+        self.show_wireframe = visible;
+        true
+    }
+
+    /// Галочка «Поверхность» (заливка): снять можно только если включена «Сетка».
+    pub fn set_surface_fill_visible(&mut self, visible: bool) -> bool {
+        if !visible && !self.show_wireframe {
+            return false;
+        }
+        self.show_surface = visible;
+        true
+    }
+
+    /// Удаляет структурную линию по индексу (используется только для невстроенных
+    /// линий — вызывающий проверяет `is_structural_line_embedded`). Геометрия
+    /// сетки в `Arc` не клонируется и не меняется, перенумеровывается только
+    /// лёгкий список `embedded_line_indices` в снимке документа.
+    pub fn remove_structural_line(&mut self, index: usize) -> Option<StructuralLine> {
+        if index >= self.structural_lines.len() {
+            return None;
+        }
+        self.embedded_line_indices.retain(|&i| i != index);
+        for line_index in &mut self.embedded_line_indices {
+            if *line_index > index {
+                *line_index -= 1;
+            }
+        }
+        Some(self.structural_lines.remove(index))
     }
 
     /// Добавляет растровый слой; возвращает его индекс в списке.

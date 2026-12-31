@@ -146,13 +146,30 @@ pub struct SelectedStructuralLineDto {
     pub selected_vertex: Option<usize>,
     pub can_delete_vertex: bool,
     pub continuation: Option<StructuralLineContinuationDto>,
+    /// Линия встроена в построенную поверхность: геометрия, цвет и удаление заблокированы.
+    pub embedded: bool,
 }
 
 /// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
 /// режим редактирования растра.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SceneSnapshot {
+    /// Галочка «Поверхность» (заливка поверхности / прежнего белого квадрата).
     pub show_surface: bool,
+    /// Галочка «Сетка» (каркас рёбер построенной треугольной сетки поверх растров).
+    pub show_wireframe: bool,
+    /// Галочка «Поверх растров» (заливка поверхности поверх слоя растров).
+    pub surface_above_rasters: bool,
+    /// Непрозрачность заливки поверхности (0.0…1.0).
+    pub surface_opacity: f32,
+    /// Текущий шаг построения сетки в метрах.
+    pub surface_grid_step: f32,
+    /// Построена ли треугольная сетка поверхности.
+    pub surface_built: bool,
+    /// Построена сетка, но линии или шаг с момента построения изменились.
+    pub surface_dirty: bool,
+    pub surface_vertex_count: usize,
+    pub surface_triangle_count: usize,
     pub show_grid: bool,
     pub show_rasters: bool,
     /// Включён ли общий режим привязки по базисным линиям (общая галочка вкладки «Растры»).
@@ -210,8 +227,18 @@ impl SceneSnapshot {
                 image_missing: layer.image_missing,
             })
             .collect();
+        let surface_vertex_count = scene.terrain.as_ref().map_or(0, |t| t.vertices.len());
+        let surface_triangle_count = scene.terrain.as_ref().map_or(0, |t| t.triangle_count());
         Self {
             show_surface: scene.show_surface,
+            show_wireframe: scene.show_wireframe,
+            surface_above_rasters: scene.surface_above_rasters,
+            surface_opacity: scene.surface_opacity,
+            surface_grid_step: scene.surface_grid_step,
+            surface_built: scene.terrain.is_some(),
+            surface_dirty: scene.is_surface_dirty(),
+            surface_vertex_count,
+            surface_triangle_count,
             show_grid: scene.show_grid,
             show_rasters: scene.show_rasters,
             baseline_mode_enabled: scene.baseline_mode_enabled,
@@ -251,6 +278,10 @@ pub enum PanelError {
     StructuralLinesHidden,
     /// Некорректная строка цвета черновика (ожидается `#rrggbb`).
     InvalidStructuralLineColor,
+    /// Шаг сетки поверхности вне допустимого диапазона или не число.
+    InvalidSurfaceGridStep,
+    /// Ошибка построения триангуляции поверхности.
+    TerrainBuild(String),
 }
 
 impl fmt::Display for PanelError {
@@ -278,6 +309,13 @@ impl fmt::Display for PanelError {
             Self::InvalidStructuralLineColor => {
                 write!(f, "некорректный цвет линии: ожидается формат #rrggbb")
             }
+            Self::InvalidSurfaceGridStep => write!(
+                f,
+                "некорректный шаг сетки: введите число от {} до {} м",
+                crate::terrain::MIN_SURFACE_GRID_STEP as u32,
+                crate::terrain::MAX_SURFACE_GRID_STEP as u32
+            ),
+            Self::TerrainBuild(message) => write!(f, "{message}"),
         }
     }
 }
@@ -440,6 +478,7 @@ mod tests {
             selected_vertex: Some(2),
             can_delete_vertex: true,
             continuation: None,
+            embedded: false,
         };
         assert_eq!(
             serde_json::to_value(&selected_dto).unwrap(),
@@ -450,6 +489,7 @@ mod tests {
                 "selected_vertex": 2,
                 "can_delete_vertex": true,
                 "continuation": null,
+                "embedded": false,
             })
         );
 
@@ -470,6 +510,7 @@ mod tests {
                 "selected_vertex": 2,
                 "can_delete_vertex": true,
                 "continuation": {"from_start": true, "added_count": 1},
+                "embedded": false,
             })
         );
 

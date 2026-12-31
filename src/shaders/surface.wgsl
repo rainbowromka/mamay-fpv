@@ -1,6 +1,7 @@
 struct FrameUniforms {
     mvp: mat4x4<f32>,
     light_direction: vec4<f32>,
+    surface_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -27,11 +28,11 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    // Исходная поверхность — плоская и белая (условный снег).
+    // Исходная поверхность — плоская и белая (условный снег), альфа — непрозрачность заливки.
     let base_color = vec3<f32>(1.0, 1.0, 1.0);
     let ambient = 0.3;
     // light_direction указывает НА источник света.
     let diffuse = max(dot(normalize(input.normal), normalize(frame.light_direction.xyz)), 0.0);
     let color = base_color * (ambient + diffuse);
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(color, clamp(frame.surface_params.x, 0.0, 1.0));
 }

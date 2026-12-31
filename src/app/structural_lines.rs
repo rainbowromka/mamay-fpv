@@ -30,6 +30,7 @@ impl App {
         let index = self.selected_structural_line?;
         let line = self.scene.structural_lines.get(index)?;
         let point_count = line.points.len();
+        let embedded = self.scene.is_structural_line_embedded(index);
         let selected_vertex = self.selected_structural_vertex.filter(|&v| v < point_count);
         let continuation = self.structural_line_continuation.map(|session| {
             StructuralLineContinuationDto {
@@ -42,8 +43,9 @@ impl App {
             point_count,
             color: slines::color_to_hex(line.color),
             selected_vertex,
-            can_delete_vertex: selected_vertex.is_some() && point_count > 2,
+            can_delete_vertex: !embedded && selected_vertex.is_some() && point_count > 2,
             continuation,
+            embedded,
         })
     }
 
@@ -163,7 +165,10 @@ impl App {
                     slines::StructuralLineHit::Vertex { point, .. } => Some(point),
                     slines::StructuralLineHit::Segment { .. } => None,
                 };
-                if let Some(ground) = ground.filter(|g| g.is_finite()) {
+                // Встроенная в поверхность линия только выделяется: перетаскивание не стартует.
+                if !self.scene.is_structural_line_embedded(line_index)
+                    && let Some(ground) = ground.filter(|g| g.is_finite())
+                {
                     let original_points =
                         self.scene.structural_lines[line_index].points.clone();
                     let kind = match hit {
@@ -215,6 +220,9 @@ impl App {
         let Some(drag) = self.structural_line_drag.as_ref() else {
             return false;
         };
+        if self.scene.is_structural_line_embedded(drag.line_index) {
+            return false;
+        }
         let delta = point - drag.start_ground;
         if !delta.is_finite() {
             return false;
@@ -277,6 +285,9 @@ impl App {
         else {
             return;
         };
+        if self.scene.is_structural_line_embedded(index) {
+            return;
+        }
         let point_count = self.scene.structural_lines[index].points.len();
         if point_count <= 2 {
             return;
@@ -306,10 +317,13 @@ impl App {
             .selected_structural_line
             .filter(|&i| i < self.scene.structural_lines.len())
         {
+            if self.scene.is_structural_line_embedded(index) {
+                return Ok(self.snapshot());
+            }
             self.rollback_structural_line_drag();
             self.flush_structural_line_color_history();
             let before = self.scene.clone();
-            self.scene.structural_lines.remove(index);
+            self.scene.remove_structural_line(index);
             self.history.push(before);
         }
         self.clear_structural_line_selection_fields();
@@ -322,6 +336,7 @@ impl App {
         if let Some(index) = self
             .selected_structural_line
             .filter(|&i| i < self.scene.structural_lines.len())
+            && !self.scene.is_structural_line_embedded(index)
             && self.scene.structural_lines[index].color != color
         {
             if self.line_color_undo_before.is_none() {
@@ -342,6 +357,9 @@ impl App {
         else {
             return false;
         };
+        if self.scene.is_structural_line_embedded(index) {
+            return false;
+        }
         let point_len = self.scene.structural_lines[index].points.len();
         if point_len < 2 {
             return false;
@@ -402,6 +420,9 @@ impl App {
         else {
             return false;
         };
+        if self.scene.is_structural_line_embedded(index) {
+            return false;
+        }
         let Some(point) = point_world.filter(|p| p.is_finite()) else {
             return false;
         };
@@ -453,6 +474,9 @@ impl App {
         else {
             return false;
         };
+        if self.scene.is_structural_line_embedded(index) {
+            return false;
+        }
         let before = self.scene.clone();
         if !session.remove_last_added(&mut self.scene.structural_lines[index].points) {
             return false;
@@ -479,7 +503,9 @@ impl App {
                 else {
                     return false;
                 };
-                if segment + 1 > self.scene.structural_lines[index].points.len() {
+                if self.scene.is_structural_line_embedded(index)
+                    || segment + 1 > self.scene.structural_lines[index].points.len()
+                {
                     return false;
                 }
                 self.flush_structural_line_color_history();

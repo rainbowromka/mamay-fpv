@@ -205,6 +205,7 @@ impl App {
             renderer.set_grid_visible(self.scene.show_grid);
             renderer.set_rasters_visible(self.scene.show_rasters);
         }
+        self.sync_terrain_to_gpu();
         self.grid_step = None;
         let missing = self.rebuild_rasters_gpu();
         self.status_message = if missing.is_empty() {
@@ -301,6 +302,9 @@ impl App {
         restored.baseline_mode_enabled = self.scene.baseline_mode_enabled;
         restored.group_move_enabled = self.scene.group_move_enabled;
         restored.show_structural_lines = self.scene.show_structural_lines;
+        restored.show_wireframe = self.scene.show_wireframe;
+        restored.surface_above_rasters = self.scene.surface_above_rasters;
+        restored.surface_opacity = self.scene.surface_opacity;
 
         self.baseline_placement = None;
         self.baseline_drag = None;
@@ -321,6 +325,7 @@ impl App {
         self.selection_state = None;
         self.reset_cursor_default();
         self.rebuild_rasters_gpu();
+        self.sync_terrain_to_gpu();
         self.status_message = None;
     }
 
@@ -446,11 +451,28 @@ impl App {
                 self.finish_panel_command(reply, result);
             }
             EngineCommand::SetSurfaceVisible { visible, reply } => {
-                self.scene.show_surface = visible;
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.set_surface_visible(visible);
-                }
-                self.finish_panel_command(reply, Ok(self.snapshot()));
+                let result = self.set_surface_fill_visible(visible);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetTerrainWireframeVisible { visible, reply } => {
+                let result = self.set_wireframe_visible(visible);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::BuildTerrainSurface { reply } => {
+                let result = self.build_terrain_surface();
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetSurfaceGridStep { step, reply } => {
+                let result = self.set_surface_grid_step(step);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetSurfaceAboveRasters { above, reply } => {
+                let result = self.set_surface_above_rasters(above);
+                self.finish_panel_command(reply, result);
+            }
+            EngineCommand::SetSurfaceOpacity { opacity, reply } => {
+                let result = self.set_surface_opacity(opacity);
+                self.finish_panel_command(reply, result);
             }
             EngineCommand::SetGridVisible { visible, reply } => {
                 self.scene.show_grid = visible;

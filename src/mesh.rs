@@ -5,7 +5,7 @@ use glam::{Vec3, Vec4};
 
 /// Освещаемая вершина треугольника: позиция и нормаль.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
     pub position: Vec3,
     pub normal: Vec3,

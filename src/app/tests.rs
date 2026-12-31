@@ -310,14 +310,30 @@ fn panel_visibility_commands_update_scene_and_return_snapshot() {
     }));
     assert!(app.scene.show_surface && app.scene.show_grid);
 
+    // Без включённого каркаса «Поверхность» — последняя из пары и не снимается.
     let snapshot = run_panel(&mut app, |reply| EngineCommand::SetSurfaceVisible {
         visible: false,
         reply,
     })
-    .expect("команда видимости поверхности выполняется без окна");
+    .expect("попытка снять последнюю поверхность возвращает снимок");
+    assert!(snapshot.show_surface);
+    assert!(app.scene.show_surface);
+
+    // С включённым каркасом снять заливку поверхности можно.
+    let snapshot = run_panel(&mut app, |reply| EngineCommand::SetTerrainWireframeVisible {
+        visible: true,
+        reply,
+    })
+    .expect("включение каркаса");
+    assert!(snapshot.show_wireframe);
+    let snapshot = run_panel(&mut app, |reply| EngineCommand::SetSurfaceVisible {
+        visible: false,
+        reply,
+    })
+    .expect("команда видимости поверхности выполняется при включённом каркасе");
     assert!(!snapshot.show_surface);
+    assert!(snapshot.show_wireframe);
     assert!(snapshot.show_grid);
-    assert!(!app.scene.show_surface);
 
     let snapshot = run_panel(&mut app, |reply| EngineCommand::SetGridVisible {
         visible: false,
@@ -327,32 +343,28 @@ fn panel_visibility_commands_update_scene_and_return_snapshot() {
     assert!(!snapshot.show_surface);
     assert!(!snapshot.show_grid);
 
+    // Теперь каркас — последний включённый: снять его нельзя.
+    let snapshot = run_panel(&mut app, |reply| EngineCommand::SetTerrainWireframeVisible {
+        visible: false,
+        reply,
+    })
+    .expect("попытка снять последний каркас возвращает снимок");
+    assert!(snapshot.show_wireframe);
+
     let snapshot = run_panel(&mut app, |reply| EngineCommand::SetSurfaceVisible {
         visible: true,
         reply,
     })
-    .expect("повторное включение возвращает true");
+    .expect("повторное включение поверхности возвращает true");
     assert!(snapshot.show_surface);
     assert!(app.scene.show_surface);
     assert!(!app.scene.show_grid);
 
     let events = events.lock().expect("блокировка событий");
-    assert_eq!(
-        events.len(),
-        3,
-        "каждое изменение видимости шлёт SceneChanged"
-    );
+    assert!(events.iter().all(|e| matches!(e, EngineEvent::SceneChanged(_))));
     assert!(matches!(
-        &events[0],
-        EngineEvent::SceneChanged(s) if !s.show_surface && s.show_grid
-    ));
-    assert!(matches!(
-        &events[1],
-        EngineEvent::SceneChanged(s) if !s.show_surface && !s.show_grid
-    ));
-    assert!(matches!(
-        &events[2],
-        EngineEvent::SceneChanged(s) if s.show_surface && !s.show_grid
+        &events.last(),
+        Some(EngineEvent::SceneChanged(s)) if s.show_surface && s.show_wireframe && !s.show_grid
     ));
 }
 

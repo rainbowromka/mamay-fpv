@@ -582,3 +582,70 @@ body {
   font-size: 11px;
   color: #6b7280;
 }
+
+.terrain-surface-panel {
+  margin-top: 0;
+}
+
+.surface-fill-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.surface-fill-row .checkbox-row {
+  margin: 0;
+}
+
+.surface-above-label {
+  font-size: 12px;
+  color: #b9bec8;
+}
+
+.surface-opacity-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: #b9bec8;
+}
+
+.surface-opacity-label input[type="range"] {
+  width: 100%;
+  accent-color: #2b5a8c;
+}
+
+.surface-step-block {
+  margin-top: 12px;
+}
+
+.surface-step-input-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.surface-step-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.surface-dirty-warning {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: #ffd166;
+}
+
+.embedded-banner {
+  margin: 6px 0 8px;
+  padding: 5px 8px;
+  border: 1px solid #8a6518;
+  border-radius: 5px;
+  background: #2c2618;
+  font-size: 11px;
+  color: #ffd166;
+}

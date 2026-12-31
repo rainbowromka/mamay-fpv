@@ -53,6 +53,24 @@ impl FrameColor {
 
 pub const CLEAR_COLOR: FrameColor = FrameColor::opaque(0.08, 0.09, 0.12);
 
+const QUAD_INDICES_U32: [u32; 6] = [0, 1, 2, 0, 2, 3];
+
+/// Шаг прохода наложения для пары «заливка поверхности / слой растров».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfacePassStep {
+    Fill,
+    Rasters,
+}
+
+/// Порядок отрисовки заливки и растров: каркас и линии рисуются после обоих.
+pub fn surface_pass_steps(above_rasters: bool) -> [SurfacePassStep; 2] {
+    if above_rasters {
+        [SurfacePassStep::Rasters, SurfacePassStep::Fill]
+    } else {
+        [SurfacePassStep::Fill, SurfacePassStep::Rasters]
+    }
+}
+
 pub fn surface_size(width: u32, height: u32) -> Option<(u32, u32)> {
     if width == 0 || height == 0 {
         None
@@ -127,9 +145,17 @@ pub struct Renderer {
     is_minimized: bool,
     camera: Camera,
     surface_vertex_buffer: wgpu::Buffer,
+    surface_vertex_buffer_capacity: usize,
     surface_index_buffer: wgpu::Buffer,
+    surface_index_buffer_capacity: usize,
     surface_index_count: u32,
     surface_visible: bool,
+    surface_above_rasters: bool,
+    surface_opacity: f32,
+    wireframe_visible: bool,
+    wireframe_buffer: wgpu::Buffer,
+    wireframe_vertex_count: u32,
+    wireframe_buffer_capacity: usize,
     grid_visible: bool,
     rasters_visible: bool,
     line_vertex_buffer: wgpu::Buffer,
@@ -217,15 +243,23 @@ impl Renderer {
 
         let surface_index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("surface-index-buffer"),
-            size: std::mem::size_of_val(&SceneDocument::SURFACE_INDICES) as u64,
+            size: std::mem::size_of_val(&QUAD_INDICES_U32) as u64,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(
             &surface_index_buffer,
             0,
-            bytemuck::cast_slice(&SceneDocument::SURFACE_INDICES),
+            bytemuck::cast_slice(&QUAD_INDICES_U32),
         );
+
+        let wireframe_buffer_capacity = 256;
+        let wireframe_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain-wireframe-buffer"),
+            size: (std::mem::size_of::<LineVertex>() * wireframe_buffer_capacity) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame-uniform-buffer"),
@@ -363,9 +397,17 @@ impl Renderer {
             is_minimized,
             camera: Camera::framing(Vec3::ZERO, scene.bounding_radius(), aspect),
             surface_vertex_buffer,
+            surface_vertex_buffer_capacity: surface_vertices.len(),
             surface_index_buffer,
-            surface_index_count: SceneDocument::SURFACE_INDICES.len() as u32,
+            surface_index_buffer_capacity: QUAD_INDICES_U32.len(),
+            surface_index_count: QUAD_INDICES_U32.len() as u32,
             surface_visible: scene.show_surface,
+            surface_above_rasters: scene.surface_above_rasters,
+            surface_opacity: scene.surface_opacity,
+            wireframe_visible: scene.show_wireframe,
+            wireframe_buffer,
+            wireframe_vertex_count: 0,
+            wireframe_buffer_capacity,
             grid_visible: scene.show_grid,
             rasters_visible: scene.show_rasters,
             line_vertex_buffer,
@@ -436,6 +478,77 @@ impl Renderer {
     /// Включает/выключает отрисовку поверхности без удаления её ресурсов.
     pub fn set_surface_visible(&mut self, visible: bool) {
         self.surface_visible = visible;
+    }
+
+    /// Задаёт флаги и параметры отображения поверхности из движка (без GPU-операций).
+    pub fn set_surface_display(
+        &mut self,
+        show_surface: bool,
+        show_wireframe: bool,
+        above_rasters: bool,
+        opacity: f32,
+    ) {
+        self.surface_visible = show_surface;
+        self.wireframe_visible = show_wireframe;
+        self.surface_above_rasters = above_rasters;
+        if opacity.is_finite() {
+            self.surface_opacity = opacity.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Загружает в GPU геометрию заливки поверхности и рёбра каркаса. Вызывается
+    /// только при смене построенной сетки (или переключении на прежний квадрат).
+    /// Буферы пересоздаются лишь при превышении ёмкости, иначе обновляются через
+    /// `queue.write_buffer` с `Uint32` индексами.
+    pub fn set_terrain_geometry(
+        &mut self,
+        vertices: &[Vertex],
+        indices: &[u32],
+        wireframe: &[LineVertex],
+    ) {
+        if vertices.len() > self.surface_vertex_buffer_capacity {
+            self.surface_vertex_buffer_capacity = vertices.len().max(4).next_power_of_two();
+            self.surface_vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("surface-vertex-buffer"),
+                size: (std::mem::size_of::<Vertex>() * self.surface_vertex_buffer_capacity) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !vertices.is_empty() {
+            self.queue
+                .write_buffer(&self.surface_vertex_buffer, 0, bytemuck::cast_slice(vertices));
+        }
+
+        if indices.len() > self.surface_index_buffer_capacity {
+            self.surface_index_buffer_capacity = indices.len().max(6).next_power_of_two();
+            self.surface_index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("surface-index-buffer"),
+                size: (std::mem::size_of::<u32>() * self.surface_index_buffer_capacity) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !indices.is_empty() {
+            self.queue
+                .write_buffer(&self.surface_index_buffer, 0, bytemuck::cast_slice(indices));
+        }
+        self.surface_index_count = indices.len() as u32;
+
+        if wireframe.len() > self.wireframe_buffer_capacity {
+            self.wireframe_buffer_capacity = wireframe.len().next_power_of_two();
+            self.wireframe_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain-wireframe-buffer"),
+                size: (std::mem::size_of::<LineVertex>() * self.wireframe_buffer_capacity) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if !wireframe.is_empty() {
+            self.queue
+                .write_buffer(&self.wireframe_buffer, 0, bytemuck::cast_slice(wireframe));
+        }
+        self.wireframe_vertex_count = wireframe.len() as u32;
     }
 
     /// Включает/выключает отрисовку сетки (линий) без перестроения буферов.
@@ -678,7 +791,8 @@ impl Renderer {
             });
 
         let aspect = self.config.width as f32 / self.config.height as f32;
-        let uniforms = FrameUniforms::new(self.camera.mvp_matrix(aspect), LIGHT_DIRECTION);
+        let mut uniforms = FrameUniforms::new(self.camera.mvp_matrix(aspect), LIGHT_DIRECTION);
+        uniforms.surface_params.x = self.surface_opacity;
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -709,33 +823,12 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            if self.surface_visible {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_vertex_buffer(0, self.surface_vertex_buffer.slice(..));
-                pass.set_index_buffer(self.surface_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.surface_index_count, 0, 0..1);
-            }
-
-            // Все объекты на Z = 0, поэтому наложение задаётся порядком
-            // отрисовки (поверхность → растры → линии), а тест глубины у
-            // растров и линий отключён: ряби на общей высоте не возникает.
-            // Скрытые общей или индивидуальной галочкой растры пропускаются,
-            // но их текстуры и буферы остаются в `self.rasters`.
-            if self.rasters_visible && !self.rasters.is_empty() {
-                pass.set_pipeline(&self.raster_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
-                pass.set_index_buffer(
-                    self.raster_index_buffer.slice(..),
-                    wgpu::IndexFormat::Uint16,
-                );
-                for raster in &self.rasters {
-                    if !raster.visible {
-                        continue;
-                    }
-                    pass.set_bind_group(1, &raster.bind_group, &[]);
-                    pass.set_vertex_buffer(0, raster.vertex_buffer.slice(..));
-                    pass.draw_indexed(0..RASTER_INDICES.len() as u32, 0, 0..1);
+            // Все объекты на Z = 0, поэтому наложение задаётся порядком отрисовки,
+            // а тест глубины у поверхности, растров и линий отключён: ряби нет.
+            for step in surface_pass_steps(self.surface_above_rasters) {
+                match step {
+                    SurfacePassStep::Fill => self.draw_surface_fill(&mut pass),
+                    SurfacePassStep::Rasters => self.draw_rasters(&mut pass),
                 }
             }
 
@@ -744,6 +837,12 @@ impl Renderer {
             if self.grid_visible {
                 pass.set_vertex_buffer(0, self.line_vertex_buffer.slice(..));
                 pass.draw(0..self.line_vertex_count, 0..1);
+            }
+            // Каркас треугольной сетки — всегда поверх растров и заливки,
+            // но ниже рамок выбора и структурных линий.
+            if self.wireframe_visible && self.wireframe_vertex_count > 0 {
+                pass.set_vertex_buffer(0, self.wireframe_buffer.slice(..));
+                pass.draw(0..self.wireframe_vertex_count, 0..1);
             }
             if self.selection_vertex_count > 0 {
                 pass.set_vertex_buffer(0, self.selection_buffer.slice(..));
@@ -766,6 +865,36 @@ impl Renderer {
         self.queue.submit(std::iter::once(encoder.finish()));
         self.queue.present(surface_texture);
         Ok(())
+    }
+
+    fn draw_surface_fill(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if !self.surface_visible || self.surface_index_count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.surface_vertex_buffer.slice(..));
+        pass.set_index_buffer(self.surface_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.surface_index_count, 0, 0..1);
+    }
+
+    fn draw_rasters(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if !self.rasters_visible || self.rasters.is_empty() {
+            return;
+        }
+        // Скрытые общей или индивидуальной галочкой растры пропускаются, но их
+        // текстуры и буферы остаются в `self.rasters`.
+        pass.set_pipeline(&self.raster_pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_index_buffer(self.raster_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+        for raster in &self.rasters {
+            if !raster.visible {
+                continue;
+            }
+            pass.set_bind_group(1, &raster.bind_group, &[]);
+            pass.set_vertex_buffer(0, raster.vertex_buffer.slice(..));
+            pass.draw_indexed(0..RASTER_INDICES.len() as u32, 0, 0..1);
+        }
     }
 
     fn acquire_frame(&mut self) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
@@ -882,7 +1011,7 @@ fn create_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: config.format,
-                blend: None,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -891,10 +1020,13 @@ fn create_pipeline(
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
+        // Заливка рисуется по порядку слоёв без теста/записи глубины: на общей
+        // высоте Z = 0 ряби нет, а прозрачная поверхность смешивается с тем,
+        // что нарисовано раньше неё.
         depth_stencil: Some(wgpu::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -1066,6 +1198,18 @@ mod tests {
         assert_eq!(surface_size(1280, 720), Some((1280, 720)));
         assert_eq!(surface_size(3840, 2160), Some((3840, 2160)));
         assert_eq!(surface_size(1, 1), Some((1, 1)));
+    }
+
+    #[test]
+    fn surface_pass_order_respects_above_rasters_flag() {
+        assert_eq!(
+            surface_pass_steps(false),
+            [SurfacePassStep::Fill, SurfacePassStep::Rasters]
+        );
+        assert_eq!(
+            surface_pass_steps(true),
+            [SurfacePassStep::Rasters, SurfacePassStep::Fill]
+        );
     }
 
     #[test]

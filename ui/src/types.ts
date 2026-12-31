@@ -92,10 +92,27 @@ export type SelectedStructuralLineDto = {
   can_delete_vertex: boolean;
   /** Активное продолжение линии (null вне режима продолжения). */
   continuation: StructuralLineContinuationDto | null;
+  /** Встроена в построенную поверхность: форма, цвет и удаление заблокированы. */
+  embedded: boolean;
 };
 
 export type SceneSnapshot = {
+  /** Галочка «Поверхность» (заливка поверхности / прежний белый квадрат). */
   show_surface: boolean;
+  /** Галочка «Сетка» (каркас рёбер построенной треугольной сетки поверх растров). */
+  show_wireframe: boolean;
+  /** Галочка «Поверх растров» (заливка поверхности поверх слоя растров). */
+  surface_above_rasters: boolean;
+  /** Непрозрачность заливки поверхности (0…1). */
+  surface_opacity: number;
+  /** Шаг построения сетки в метрах (применяется кнопкой построения). */
+  surface_grid_step: number;
+  /** Построена ли треугольная сетка поверхности. */
+  surface_built: boolean;
+  /** Линии или шаг изменились после последнего построения сетки. */
+  surface_dirty: boolean;
+  surface_vertex_count: number;
+  surface_triangle_count: number;
   show_grid: boolean;
   show_rasters: boolean;
   /** Включён ли общий режим привязки по базисным линиям. */

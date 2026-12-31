@@ -42,8 +42,20 @@ pub enum EngineCommand {
     SelectRaster { index: Option<usize>, reply: ReplySender },
     /// Удалить растровый слой по индексу из документа и GPU.
     DeleteRaster { index: usize, reply: ReplySender },
-    /// Включить или выключить отображение поверхности сцены.
+    /// Включить или выключить отображение поверхности сцены (галочка «Поверхность»).
+    /// Последняя из пары «Сетка»/«Поверхность» не снимается.
     SetSurfaceVisible { visible: bool, reply: ReplySender },
+    /// Включить или выключить каркас построенной сетки поверхности (галочка «Сетка»).
+    SetTerrainWireframeVisible { visible: bool, reply: ReplySender },
+    /// Построить или перестроить треугольную сетку поверхности по текущему шагу
+    /// и структурным линиям (один шаг истории).
+    BuildTerrainSurface { reply: ReplySender },
+    /// Задать шаг построения сетки поверхности (20…500 м, сетка не перестраивается).
+    SetSurfaceGridStep { step: f32, reply: ReplySender },
+    /// Рисовать заливку поверхности поверх растровых слоёв или под ними.
+    SetSurfaceAboveRasters { above: bool, reply: ReplySender },
+    /// Непрозрачность белой заливки поверхности (0.0…1.0).
+    SetSurfaceOpacity { opacity: f32, reply: ReplySender },
     /// Включить или выключить отображение координатной сетки.
     SetGridVisible { visible: bool, reply: ReplySender },
     /// Включить или выключить отображение всех растровых слоёв сразу.

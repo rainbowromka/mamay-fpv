@@ -421,11 +421,17 @@ pub const LIGHT_DIRECTION: Vec3 = Vec3::new(-0.4, -0.6, 0.7);
 pub struct FrameUniforms {
     pub mvp: Mat4,
     pub light_direction: Vec4,
+    /// Параметры заливки поверхности: `.x` — непрозрачность (остальные в резерве).
+    pub surface_params: Vec4,
 }
 
 impl FrameUniforms {
     pub fn new(mvp: Mat4, light_direction: Vec3) -> Self {
-        Self { mvp, light_direction: light_direction.normalize().extend(0.0) }
+        Self {
+            mvp,
+            light_direction: light_direction.normalize().extend(0.0),
+            surface_params: Vec4::new(1.0, 0.0, 0.0, 0.0),
+        }
     }
 }
 

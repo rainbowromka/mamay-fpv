@@ -122,13 +122,16 @@ export default function StructuralLinesPanel({
               <h3 className="structural-selected-title">
                 Выбранная линия №{selectedLine.index + 1}
               </h3>
+              {selectedLine.embedded && (
+                <p className="embedded-banner">Встроена в поверхность — редактирование недоступно</p>
+              )}
               <div className="structural-color-row">
                 <label className="structural-color-label">
                   <span>Цвет линии</span>
                   <input
                     type="color"
                     value={selectedLine.color}
-                    disabled={disabled || hidden}
+                    disabled={disabled || hidden || selectedLine.embedded}
                     onChange={(event) => onSelectedColorChange(event.target.value)}
                   />
                 </label>
@@ -147,13 +150,15 @@ export default function StructuralLinesPanel({
                 <button
                   type="button"
                   className="button"
-                  disabled={disabled || !selectedLine.can_delete_vertex}
+                  disabled={disabled || selectedLine.embedded || !selectedLine.can_delete_vertex}
                   title={
-                    selectedLine.selected_vertex === null
-                      ? "Сначала кликните по вершине линии на сцене (Del)"
-                      : selectedLine.point_count <= 2
-                        ? "У линии должно остаться не меньше 2 точек"
-                        : "Удалить выбранную вершину (Del)"
+                    selectedLine.embedded
+                      ? "Линия встроена в поверхность — удаление вершин заблокировано"
+                      : selectedLine.selected_vertex === null
+                        ? "Сначала кликните по вершине линии на сцене (Del)"
+                        : selectedLine.point_count <= 2
+                          ? "У линии должно остаться не меньше 2 точек"
+                          : "Удалить выбранную вершину (Del)"
                   }
                   onClick={onSelectedDeleteVertex}
                 >
@@ -162,8 +167,12 @@ export default function StructuralLinesPanel({
                 <button
                   type="button"
                   className="button button-danger"
-                  disabled={disabled}
-                  title="Удалить всю эту линию из сцены (откатывается через Ctrl+Z)"
+                  disabled={disabled || selectedLine.embedded}
+                  title={
+                    selectedLine.embedded
+                      ? "Линия встроена в поверхность — удаление заблокировано"
+                      : "Удалить всю эту линию из сцены (откатывается через Ctrl+Z)"
+                  }
                   onClick={onSelectedDeleteLine}
                 >
                   Удалить
@@ -173,8 +182,12 @@ export default function StructuralLinesPanel({
                 <button
                   type="button"
                   className="button"
-                  disabled={disabled || hidden}
-                  title="Продолжить рисование от первой точки линии"
+                  disabled={disabled || hidden || selectedLine.embedded}
+                  title={
+                    selectedLine.embedded
+                      ? "Линия встроена в поверхность — продолжение заблокировано"
+                      : "Продолжить рисование от первой точки линии"
+                  }
                   onClick={() => onSelectedStartContinuation(true)}
                 >
                   Продолжить от начала
@@ -182,22 +195,35 @@ export default function StructuralLinesPanel({
                 <button
                   type="button"
                   className="button"
-                  disabled={disabled || hidden}
-                  title="Продолжить рисование от последней точки линии"
+                  disabled={disabled || hidden || selectedLine.embedded}
+                  title={
+                    selectedLine.embedded
+                      ? "Линия встроена в поверхность — продолжение заблокировано"
+                      : "Продолжить рисование от последней точки линии"
+                  }
                   onClick={() => onSelectedStartContinuation(false)}
                 >
                   Продолжить от конца
                 </button>
               </div>
-              <p className="hint">
-                Правки применяются сразу. Тяните квадратик — двигается вершина, тяните за отрезок —
-                двигается вся линия. Клик по вершине выбирает её: Del — удалить вершину. Insert у
-                середины отрезка вставляет вершину, а у первой/последней точки включает продолжение
-                от этого конца. Enter или «Сохранить» — закрыть линию (снять выделение). Esc —
-                отменить текущее перетаскивание, а вне перетаскивания — снять выделение. «Удалить»
-                удаляет всю линию. Ctrl+Z / Ctrl+Y — отмена и повтор. Камера: ПКМ, СКМ, колесо,
-                WASD/Q/E + Shift.
-              </p>
+              {selectedLine.embedded ? (
+                <p className="hint">
+                  Линия входит в сетку построенной поверхности: точки, форма, цвет и удаление закреплены
+                  за сеткой. Снимок линии отдельно от сетки меняется только вместе с обновлением сетки.
+                  Enter, Esc или «Сохранить» — снять выделение. Новые линии, нарисованные после
+                  построения, редактируются свободно до следующего «Перестроить поверхность».
+                </p>
+              ) : (
+                <p className="hint">
+                  Правки применяются сразу. Тяните квадратик — двигается вершина, тяните за отрезок —
+                  двигается вся линия. Клик по вершине выбирает её: Del — удалить вершину. Insert у
+                  середины отрезка вставляет вершину, а у первой/последней точки включает продолжение
+                  от этого конца. Enter или «Сохранить» — закрыть линию (снять выделение). Esc —
+                  отменить текущее перетаскивание, а вне перетаскивания — снять выделение. «Удалить»
+                  удаляет всю линию. Ctrl+Z / Ctrl+Y — отмена и повтор. Камера: ПКМ, СКМ, колесо,
+                  WASD/Q/E + Shift.
+                </p>
+              )}
             </div>
           )}
         </>

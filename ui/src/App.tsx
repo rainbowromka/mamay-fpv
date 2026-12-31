@@ -154,6 +154,14 @@ export default function App() {
   const selected = snapshot?.selected ?? null;
   const layers = snapshot?.layers ?? [];
   const showSurface = snapshot?.show_surface ?? true;
+  const showWireframe = snapshot?.show_wireframe ?? false;
+  const surfaceAboveRasters = snapshot?.surface_above_rasters ?? false;
+  const surfaceOpacity = snapshot?.surface_opacity ?? 1;
+  const surfaceGridStep = snapshot?.surface_grid_step ?? 50;
+  const surfaceBuilt = snapshot?.surface_built ?? false;
+  const surfaceDirty = snapshot?.surface_dirty ?? false;
+  const surfaceVertexCount = snapshot?.surface_vertex_count ?? 0;
+  const surfaceTriangleCount = snapshot?.surface_triangle_count ?? 0;
   const showGrid = snapshot?.show_grid ?? true;
   const showRasters = snapshot?.show_rasters ?? true;
   const baselineModeEnabled = snapshot?.baseline_mode_enabled ?? false;
@@ -213,6 +221,14 @@ export default function App() {
       {activeTab === "surface" && (
         <SurfaceTab
           showSurface={showSurface}
+          showWireframe={showWireframe}
+          surfaceAboveRasters={surfaceAboveRasters}
+          surfaceOpacity={surfaceOpacity}
+          surfaceGridStep={surfaceGridStep}
+          surfaceBuilt={surfaceBuilt}
+          surfaceDirty={surfaceDirty}
+          surfaceVertexCount={surfaceVertexCount}
+          surfaceTriangleCount={surfaceTriangleCount}
           showGrid={showGrid}
           showStructuralLines={showStructuralLines}
           structuralLineDraft={structuralLineDraft}
@@ -221,6 +237,27 @@ export default function App() {
           actionMessage={actionMessage}
           onSurfaceChange={(visible) =>
             runCommand(() => invoke("set_surface_visible", { visible }), null)
+          }
+          onWireframeChange={(visible) =>
+            runCommand(() => invoke("set_terrain_wireframe_visible", { visible }), null)
+          }
+          onAboveRastersChange={(above) =>
+            runCommand(() => invoke("set_surface_above_rasters", { above }), null)
+          }
+          onSurfaceOpacityChange={(opacity) => {
+            invoke("set_surface_opacity", { opacity })
+              .then((result) => {
+                if (result && typeof result === "object" && "layers" in result) {
+                  setSnapshot(result as SceneSnapshot);
+                }
+              })
+              .catch((error) => setActionMessage(String(error)));
+          }}
+          onSurfaceGridStepChange={(stepText) =>
+            runCommand(() => invoke("set_surface_grid_step", { step: stepText }), null)
+          }
+          onTerrainBuild={() =>
+            runCommand(() => invoke("build_terrain_surface"), "Поверхность построена")
           }
           onGridChange={(visible) =>
             runCommand(() => invoke("set_grid_visible", { visible }), null)

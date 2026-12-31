@@ -118,6 +118,7 @@ impl App {
                 self.baseline_overlay_vertices = None;
                 self.structural_overlay_vertices = None;
                 self.structural_line_draft = None;
+                self.clear_structural_line_selection_for_reset();
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
@@ -129,6 +130,9 @@ impl App {
                         controller.release_all();
                     }
                     self.cancel_raster_drag();
+                    if self.rollback_structural_line_drag() {
+                        self.after_scene_mutation();
+                    }
                     self.rollback_active_baseline_drag();
                     if self.rollback_group_move_drag() {
                         self.after_scene_mutation();
@@ -198,6 +202,9 @@ impl App {
                     }
                 } else if pressed {
                     if self.handle_structural_draft_key(code, event.repeat) {
+                        return;
+                    }
+                    if self.handle_structural_line_selection_key(code, event.repeat) {
                         return;
                     }
                     match code {
@@ -272,18 +279,21 @@ impl App {
                             self.begin_structural_line_press();
                         } else if self.group_scale.is_some() {
                             self.begin_group_scale_press();
-                        } else if self.begin_baseline_press() {
-                            if self.baseline_placement.is_some() {
+                        } else if !self.begin_structural_line_selection_press() {
+                            if self.begin_baseline_press() {
+                                if self.baseline_placement.is_some() {
+                                    window.set_cursor(CursorIcon::Grabbing);
+                                }
+                            } else if self.begin_group_move_press()
+                                || self.begin_baseline_mode_press()
+                                || self.begin_raster_drag()
+                            {
                                 window.set_cursor(CursorIcon::Grabbing);
                             }
-                        } else if self.begin_group_move_press()
-                            || self.begin_baseline_mode_press()
-                            || self.begin_raster_drag()
-                        {
-                            window.set_cursor(CursorIcon::Grabbing);
                         }
                     }
                 } else {
+                    self.end_structural_line_drag();
                     self.end_baseline_drag();
                     self.end_baseline_mode_drag();
                     self.end_raster_drag();
@@ -342,7 +352,12 @@ impl App {
                     window.request_redraw();
                     return;
                 }
-                if self
+                if self.structural_line_drag.is_some() {
+                    let point = self.cursor_ground_point();
+                    if self.update_structural_line_drag(point) {
+                        window.request_redraw();
+                    }
+                } else if self
                     .baseline_placement
                     .as_ref()
                     .is_some_and(BaselinePlacement::is_dragging)

@@ -27,6 +27,25 @@ pub const SQUARE_SIDE_PX: f32 = baseline::SQUARE_SIDE_PX;
 /// Альфа сегмента предпросмотра от последней точки черновика к курсору.
 pub const PREVIEW_ALPHA: f32 = 0.45;
 
+/// Порог попадания клика по сегменту в экранных пикселях.
+pub const SEGMENT_HIT_PX: f32 = 6.0;
+
+/// Половина стороны зоны захвата квадратика вершины: 6 пикселей (зона 12×12 px).
+pub const HIT_HALF_SIZE_PX: f32 = baseline::HIT_HALF_SIZE_PX;
+
+/// Цвет квадратиков вершин выделенной линии — ярко-оранжевый `#FFB300`
+/// (сегменты при этом остаются в цвете самой линии).
+pub const SELECTION_SQUARE_COLOR: Vec3 = Vec3::new(1.0, 179.0 / 255.0, 0.0);
+
+/// Цвет квадратика выбранной вершины — красный.
+pub const SELECTED_VERTEX_COLOR: Vec3 = Vec3::new(1.0, 0.12, 0.1);
+
+/// Экранная сторона квадратика вершины выделенной линии в пикселях.
+pub const SELECTED_SQUARE_SIDE_PX: f32 = 7.0;
+
+/// Экранная сторона квадратика выбранной вершины в пикселях.
+pub const SELECTED_VERTEX_SIDE_PX: f32 = 9.0;
+
 /// Сохранённая структурная линия: мировые точки XY и цвет RGB (`0..=1`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructuralLine {
@@ -162,6 +181,127 @@ pub fn screen_distance_px(
     Some((cursor_screen.0 - sx).hypot(cursor_screen.1 - sy))
 }
 
+/// Попадание курсора в выделенную/выбираемую структурную линию.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuralLineHit {
+    Vertex { line: usize, point: usize },
+    Segment { line: usize, segment: usize },
+}
+
+impl StructuralLineHit {
+    pub fn line_index(self) -> usize {
+        match self {
+            Self::Vertex { line, .. } | Self::Segment { line, .. } => line,
+        }
+    }
+}
+
+/// Выделение линии (и необязательной конкретной вершины) для оверлея.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructuralLineHighlight {
+    pub line: usize,
+    pub vertex: Option<usize>,
+}
+
+/// Что и с какого смещения тащится мышью в текущем жесте перетаскивания.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructuralLineDragKind {
+    Vertex(usize),
+    WholeLine,
+}
+
+/// Активный жест перетаскивания выделенной линии (существует, пока зажата ЛКМ).
+/// Хранит исходные точки линии на момент нажатия для точного пересчёта по
+/// дельте курсора и отката по `Esc`/потере фокуса.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructuralLineDrag {
+    pub line_index: usize,
+    pub kind: StructuralLineDragKind,
+    pub start_ground: Vec2,
+    pub original_points: Vec<Vec2>,
+}
+
+/// Экранное расстояние от точки `p` до отрезка `a`–`b` в пикселях.
+pub fn screen_point_segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let ab = (b.0 - a.0, b.1 - a.1);
+    let len_sq = ab.0 * ab.0 + ab.1 * ab.1;
+    if len_sq <= 1e-12 {
+        return (p.0 - a.0).hypot(p.1 - a.1);
+    }
+    let t = (((p.0 - a.0) * ab.0 + (p.1 - a.1) * ab.1) / len_sq).clamp(0.0, 1.0);
+    let cx = a.0 + t * ab.0;
+    let cy = a.1 + t * ab.1;
+    (p.0 - cx).hypot(p.1 - cy)
+}
+
+/// Выбирает структурную линию под курсором в экранных пикселях: сначала ищет
+/// ближайшую по центру квадратика вершину внутри зоны 12×12 px (приоритет
+/// вершины над сегментом), затем ближайший сегмент в пределах `SEGMENT_HIT_PX`.
+/// Точки за камерой и сегменты с концом за камерой пропускаются.
+pub fn pick_structural_line(
+    lines: &[StructuralLine],
+    camera: &Camera,
+    viewport: (u32, u32),
+    cursor: (f32, f32),
+) -> Option<StructuralLineHit> {
+    let (width, height) = viewport;
+    if width == 0 || height == 0 || !cursor.0.is_finite() || !cursor.1.is_finite() {
+        return None;
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let aspect = w / h;
+    let to_screen = |p: Vec2| camera.world_to_screen(aspect, w, h, p.extend(SURFACE_Z));
+
+    let mut best_vertex: Option<(usize, usize, f32)> = None;
+    for (line_index, line) in lines.iter().enumerate() {
+        for (point_index, &point) in line.points.iter().enumerate() {
+            if !point.is_finite() {
+                continue;
+            }
+            let Some(screen) = to_screen(point) else {
+                continue;
+            };
+            let dx = cursor.0 - screen.0;
+            let dy = cursor.1 - screen.1;
+            if dx.abs() <= HIT_HALF_SIZE_PX && dy.abs() <= HIT_HALF_SIZE_PX {
+                let dist_sq = dx * dx + dy * dy;
+                if best_vertex.is_none_or(|(_, _, best)| dist_sq < best) {
+                    best_vertex = Some((line_index, point_index, dist_sq));
+                }
+            }
+        }
+    }
+    if let Some((line, point, _)) = best_vertex {
+        return Some(StructuralLineHit::Vertex { line, point });
+    }
+
+    let mut best_segment: Option<(usize, usize, f32)> = None;
+    for (line_index, line) in lines.iter().enumerate() {
+        let screens: Vec<Option<(f32, f32)>> = line
+            .points
+            .iter()
+            .map(|&p| {
+                if p.is_finite() {
+                    to_screen(p)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (seg_index, pair) in screens.windows(2).enumerate() {
+            let (Some(a), Some(b)) = (pair[0], pair[1]) else {
+                continue;
+            };
+            let dist = screen_point_segment_distance(cursor, a, b);
+            if dist <= SEGMENT_HIT_PX && best_segment.is_none_or(|(_, _, best)| dist < best) {
+                best_segment = Some((line_index, seg_index, dist));
+            }
+        }
+    }
+    best_segment.map(|(line, segment, _)| StructuralLineHit::Segment { line, segment })
+}
+
 fn segments_between(points: &[Vec2]) -> Vec<(Vec2, Vec2)> {
     points.windows(2).map(|w| (w[0], w[1])).collect()
 }
@@ -179,6 +319,25 @@ pub fn overlay_vertices(
     camera: &Camera,
     viewport: (u32, u32),
 ) -> Vec<LineVertex> {
+    overlay_vertices_with_selection(lines, draft, cursor_point, None, camera, viewport)
+}
+
+/// То же, что [`overlay_vertices`], плюс подсветка выделенной линии: сегменты
+/// остаются в цвете `line.color`, её квадратики получают цвет и размер подсветки,
+/// а выбранная вершина — свой контрастный цвет и больший квадратик (рисуется
+/// последней, поверх остальных).
+pub fn overlay_vertices_with_selection(
+    lines: &[StructuralLine],
+    draft: Option<&StructuralLineDraft>,
+    cursor_point: Option<Vec2>,
+    selection: Option<StructuralLineHighlight>,
+    camera: &Camera,
+    viewport: (u32, u32),
+) -> Vec<LineVertex> {
+    let selected_index = match (selection, draft) {
+        (Some(sel), None) if sel.line < lines.len() => Some(sel.line),
+        _ => None,
+    };
     let mut out = Vec::new();
     for line in lines {
         let segments = segments_between(&line.points);
@@ -210,7 +369,10 @@ pub fn overlay_vertices(
             out.push(LineVertex::new(cursor.extend(SURFACE_Z), color));
         }
     }
-    for line in lines {
+    for (index, line) in lines.iter().enumerate() {
+        if Some(index) == selected_index {
+            continue;
+        }
         out.extend(baseline::overlay_vertices_styled(
             &[],
             &line.points,
@@ -229,6 +391,34 @@ pub fn overlay_vertices(
             draft.color(),
             SQUARE_SIDE_PX,
         ));
+    }
+    if let Some(sel_index) = selected_index {
+        let line = &lines[sel_index];
+        let vertex = selection.and_then(|sel| sel.vertex).filter(|&v| v < line.points.len());
+        let other_points: Vec<Vec2> = line
+            .points
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| (Some(i) != vertex).then_some(p))
+            .collect();
+        out.extend(baseline::overlay_vertices_styled(
+            &[],
+            &other_points,
+            camera,
+            viewport,
+            SELECTION_SQUARE_COLOR,
+            SELECTED_SQUARE_SIDE_PX,
+        ));
+        if let Some(v) = vertex {
+            out.extend(baseline::overlay_vertices_styled(
+                &[],
+                &[line.points[v]],
+                camera,
+                viewport,
+                SELECTED_VERTEX_COLOR,
+                SELECTED_VERTEX_SIDE_PX,
+            ));
+        }
     }
     out
 }
@@ -433,6 +623,208 @@ mod tests {
             }
             assert!(((max_x - min_x) - SQUARE_SIDE_PX).abs() < 0.05, "ширина квадратика {} px при высоте {height}", max_x - min_x);
             assert!(((max_y - min_y) - SQUARE_SIDE_PX).abs() < 0.05, "высота квадратика {} px при высоте {height}", max_y - min_y);
+        }
+    }
+
+    fn screen_of(camera: &Camera, world: Vec2) -> (f32, f32) {
+        let aspect = VIEWPORT.0 as f32 / VIEWPORT.1 as f32;
+        camera
+            .world_to_screen(aspect, VIEWPORT.0 as f32, VIEWPORT.1 as f32, world.extend(SURFACE_Z))
+            .expect("точка перед камерой")
+    }
+
+    fn square_screen_width(camera: &Camera, verts: &[LineVertex]) -> f32 {
+        let aspect = VIEWPORT.0 as f32 / VIEWPORT.1 as f32;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for v in verts {
+            let p = Vec3::from_array(v.position);
+            let (sx, _) = camera.world_to_screen(aspect, VIEWPORT.0 as f32, VIEWPORT.1 as f32, p).unwrap();
+            min_x = min_x.min(sx);
+            max_x = max_x.max(sx);
+        }
+        max_x - min_x
+    }
+
+    #[test]
+    fn segment_distance_handles_interior_endpoints_and_degenerate_segment() {
+        assert!((screen_point_segment_distance((5.0, 3.0), (0.0, 0.0), (10.0, 0.0)) - 3.0).abs() < 1e-5);
+        assert!((screen_point_segment_distance((-4.0, 0.0), (0.0, 0.0), (10.0, 0.0)) - 4.0).abs() < 1e-5);
+        assert!((screen_point_segment_distance((14.0, 3.0), (0.0, 0.0), (10.0, 0.0)) - 5.0).abs() < 1e-5);
+        assert!((screen_point_segment_distance((3.0, 4.0), (0.0, 0.0), (0.0, 0.0)) - 5.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pick_line_prioritizes_vertices_and_respects_pixel_thresholds_at_zooms() {
+        for height in [200.0, 3000.0] {
+            let camera = top_down_camera(height);
+            let line = StructuralLine {
+                points: vec![Vec2::new(-50.0, 0.0), Vec2::new(50.0, 0.0)],
+                color: Vec3::ONE,
+            };
+            let s0 = screen_of(&camera, line.points[0]);
+            let s1 = screen_of(&camera, line.points[1]);
+
+            let near_edge_of_box = (s0.0 + 5.5, s0.1 - 5.5);
+            assert_eq!(
+                pick_structural_line(std::slice::from_ref(&line), &camera, VIEWPORT, near_edge_of_box),
+                Some(StructuralLineHit::Vertex { line: 0, point: 0 }),
+                "внутри зоны 12×12 вершина имеет приоритет над сегментом при высоте {height}"
+            );
+
+            let outside_box = (s0.0 + 6.5, s0.1 + 40.0);
+            assert_eq!(
+                pick_structural_line(std::slice::from_ref(&line), &camera, VIEWPORT, outside_box),
+                None,
+                "за пределами зоны 6 px и далеко от сегмента попадания нет (высота {height})"
+            );
+
+            // Середина сегмента со смещением по перпендикуляру в экранных пикселях.
+            let dx = s1.0 - s0.0;
+            let dy = s1.1 - s0.1;
+            let len = dx.hypot(dy);
+            let normal = (-dy / len, dx / len);
+            let mid = ((s0.0 + s1.0) * 0.5, (s0.1 + s1.1) * 0.5);
+            for (offset, expected_hit) in [
+                (0.0, true),
+                (5.5, true),
+                (6.0, true),
+                (6.5, false),
+                (20.0, false),
+            ] {
+                let cursor = (mid.0 + normal.0 * offset, mid.1 + normal.1 * offset);
+                assert_eq!(
+                    pick_structural_line(std::slice::from_ref(&line), &camera, VIEWPORT, cursor).is_some(),
+                    expected_hit,
+                    "попадание в сегмент при смещении {offset} px (высота {height})"
+                );
+            }
+            assert!(pick_structural_line(&[], &camera, VIEWPORT, mid).is_none());
+            assert!(pick_structural_line(std::slice::from_ref(&line), &camera, (0, 0), mid).is_none());
+        }
+    }
+
+    #[test]
+    fn pick_line_picks_closest_line_and_prefers_any_hit_vertex_over_segments() {
+        let camera = top_down_camera(1500.0);
+        let s_base = screen_of(&camera, Vec2::ZERO);
+        // Две параллельные на экране линии: переводим экранные точки в мировые на Z=0.
+        let world_from_screen = |sx: f32, sy: f32| ground_at_screen(&camera, sx, sy);
+        let line_a = StructuralLine {
+            points: vec![world_from_screen(s_base.0 - 100.0, s_base.1), world_from_screen(s_base.0 + 100.0, s_base.1)],
+            color: Vec3::ONE,
+        };
+        let line_b = StructuralLine {
+            points: vec![world_from_screen(s_base.0 - 100.0, s_base.1 + 12.0), world_from_screen(s_base.0 + 100.0, s_base.1 + 12.0)],
+            color: Vec3::ONE,
+        };
+        let lines = vec![line_a, line_b];
+
+        // Ближе к первой (3 px от A, 9 px от B).
+        assert_eq!(
+            pick_structural_line(&lines, &camera, VIEWPORT, (s_base.0, s_base.1 + 3.0)),
+            Some(StructuralLineHit::Segment { line: 0, segment: 0 })
+        );
+        // Ближе ко второй.
+        assert_eq!(
+            pick_structural_line(&lines, &camera, VIEWPORT, (s_base.0, s_base.1 + 8.0)),
+            Some(StructuralLineHit::Segment { line: 1, segment: 0 })
+        );
+
+        // Вершина второй линии в зоне захвата побеждает сегмент первой, даже если курсор рядом с сегментом A.
+        let vertex_b_screen = screen_of(&camera, lines[1].points[0]);
+        let near_vertex_b_far_box_a = (vertex_b_screen.0 + 4.0, vertex_b_screen.1);
+        let hit = pick_structural_line(&lines, &camera, VIEWPORT, near_vertex_b_far_box_a);
+        assert_eq!(hit, Some(StructuralLineHit::Vertex { line: 1, point: 0 }));
+
+        // Пересечение двух линий: вершина одной линии важнее чужого сегмента.
+        let crossing_a = StructuralLine {
+            points: vec![world_from_screen(s_base.0 - 50.0, s_base.1), world_from_screen(s_base.0 + 50.0, s_base.1)],
+            color: Vec3::ONE,
+        };
+        let crossing_b = StructuralLine {
+            points: vec![world_from_screen(s_base.0, s_base.1 - 50.0), world_from_screen(s_base.0, s_base.1 + 50.0)],
+            color: Vec3::ONE,
+        };
+        assert_eq!(
+            pick_structural_line(&[crossing_a, crossing_b], &camera, VIEWPORT, s_base),
+            Some(StructuralLineHit::Segment { line: 0, segment: 0 }),
+            "на пересечении без вершин берётся первая равнодалёкая линия"
+        );
+    }
+
+    #[test]
+    fn overlay_selection_keeps_segment_color_and_highlights_squares_fixed_px() {
+        for height in [250.0, 4000.0] {
+            let camera = top_down_camera(height);
+            let teal = Vec3::new(0.0, 0.9, 0.7);
+            let magenta = Vec3::new(1.0, 0.0, 1.0);
+            let line0 = StructuralLine {
+                points: vec![Vec2::new(-300.0, 0.0), Vec2::new(0.0, 100.0)],
+                color: teal,
+            };
+            let line1 = StructuralLine {
+                points: vec![Vec2::new(-200.0, 200.0), Vec2::new(0.0, 250.0), Vec2::new(200.0, 200.0)],
+                color: magenta,
+            };
+            let lines = vec![line0, line1];
+            let highlight = StructuralLineHighlight { line: 1, vertex: Some(1) };
+            let out = overlay_vertices_with_selection(&lines, None, Some(Vec2::new(999.0, 999.0)), Some(highlight), &camera, VIEWPORT);
+            // Сегменты: line0 2 вершины + line1 4 вершины = 6.
+            // Квадратики line0: 16. Два обычных квадратика выделенной: 16. Один выбранный: 8. Итого 46.
+            assert_eq!(out.len(), 46, "число вершин оверлея (высота {height})");
+            assert!(out.iter().all(|v| v.position[2] == SURFACE_Z && (v.color[3] - 1.0).abs() < 1e-6));
+            assert!(out[..6].iter().all(|v| (v.color[0] - magenta.x).abs() < 1e-5 || (v.color[0] - teal.x).abs() < 1e-5));
+            assert!((out[0].color[0] - teal.x).abs() < 1e-5);
+            assert!((out[2].color[0] - magenta.x).abs() < 1e-5, "сегмент выбранной линии сохраняет её цвет, а не цвет подсветки");
+
+            // Квадратики невыделенной line0 — в её цвете (индексы 6..22).
+            assert!(out[6..22].iter().all(|v| (v.color[0] - teal.x).abs() < 1e-5 && (v.color[1] - teal.y).abs() < 1e-5));
+            // Два остальных квадратика выбранной линии — оранжевые, 7 px (индексы 22..38).
+            assert!(out[22..38].iter().all(|v| (v.color[0] - SELECTION_SQUARE_COLOR.x).abs() < 1e-5));
+            let w_sel = square_screen_width(&camera, &out[22..30]);
+            assert!((w_sel - SELECTED_SQUARE_SIDE_PX).abs() < 0.05, "ширина квадратика подсветки {w_sel}");
+            // Выбранная вершина — последние 8 вершин, красные, 9 px.
+            assert!(out[38..46].iter().all(|v| (v.color[0] - SELECTED_VERTEX_COLOR.x).abs() < 1e-5 && v.color[1] < 0.2));
+            let w_vertex = square_screen_width(&camera, &out[38..46]);
+            assert!((w_vertex - SELECTED_VERTEX_SIDE_PX).abs() < 0.05, "ширина квадратика выбранной вершины {w_vertex}");
+
+            // Центр квадратика выбранной вершины в экранных пикселях совпадает с проекцией points[1].
+            let aspect = VIEWPORT.0 as f32 / VIEWPORT.1 as f32;
+            let (expected_sx, expected_sy) = screen_of(&camera, lines[1].points[1]);
+            let (mut min_sx, mut max_sx, mut min_sy, mut max_sy) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+            for v in &out[38..46] {
+                let (sx, sy) = camera.world_to_screen(aspect, VIEWPORT.0 as f32, VIEWPORT.1 as f32, Vec3::from_array(v.position)).unwrap();
+                min_sx = min_sx.min(sx);
+                max_sx = max_sx.max(sx);
+                min_sy = min_sy.min(sy);
+                max_sy = max_sy.max(sy);
+            }
+            assert!((((min_sx + max_sx) * 0.5 - expected_sx).abs() < 0.25) && (((min_sy + max_sy) * 0.5 - expected_sy).abs() < 0.25), "экранный центр квадратика: dx={} dy={} (height={height})", (min_sx + max_sx) * 0.5 - expected_sx, (min_sy + max_sy) * 0.5 - expected_sy);
+
+            // Без выбранной вершины все 3 квадратика линии — цвета подсветки 7 px, всего тоже 46 вершин.
+            let no_vertex = overlay_vertices_with_selection(
+                &lines,
+                None,
+                None,
+                Some(StructuralLineHighlight { line: 1, vertex: None }),
+                &camera,
+                VIEWPORT,
+            );
+            assert_eq!(no_vertex.len(), 46);
+            assert!(no_vertex[22..46].iter().all(|v| (v.color[0] - SELECTION_SQUARE_COLOR.x).abs() < 1e-5));
+            assert!((square_screen_width(&camera, &no_vertex[38..46]) - SELECTED_SQUARE_SIDE_PX).abs() < 0.05);
+
+            // Некорректный индекс выделения игнорируется — совпадает с обычным оверлеем.
+            let invalid = overlay_vertices_with_selection(
+                &lines,
+                None,
+                None,
+                Some(StructuralLineHighlight { line: 7, vertex: None }),
+                &camera,
+                VIEWPORT,
+            );
+            assert_eq!(invalid, overlay_vertices(&lines, None, None, &camera, VIEWPORT));
         }
     }
 }

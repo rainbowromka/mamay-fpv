@@ -1,11 +1,12 @@
 import StructuralLinesPanel from "./StructuralLinesPanel";
-import type { StructuralLineDraftDto } from "./types";
+import type { SelectedStructuralLineDto, StructuralLineDraftDto } from "./types";
 
 type SurfaceTabProps = {
   showSurface: boolean;
   showGrid: boolean;
   showStructuralLines: boolean;
   structuralLineDraft: StructuralLineDraftDto | null;
+  selectedStructuralLine: SelectedStructuralLineDto | null;
   disabled: boolean;
   actionMessage: string | null;
   onSurfaceChange: (visible: boolean) => void;
@@ -15,6 +16,10 @@ type SurfaceTabProps = {
   onStructuralLineColorChange: (color: string) => void;
   onStructuralLineSave: () => void;
   onStructuralLineCancel: () => void;
+  onSelectedStructuralLineColorChange: (color: string) => void;
+  onSelectedStructuralLineSave: () => void;
+  onSelectedStructuralVertexDelete: () => void;
+  onSelectedStructuralLineDelete: () => void;
 };
 
 export default function SurfaceTab({
@@ -22,6 +27,7 @@ export default function SurfaceTab({
   showGrid,
   showStructuralLines,
   structuralLineDraft,
+  selectedStructuralLine,
   disabled,
   actionMessage,
   onSurfaceChange,
@@ -31,6 +37,10 @@ export default function SurfaceTab({
   onStructuralLineColorChange,
   onStructuralLineSave,
   onStructuralLineCancel,
+  onSelectedStructuralLineColorChange,
+  onSelectedStructuralLineSave,
+  onSelectedStructuralVertexDelete,
+  onSelectedStructuralLineDelete,
 }: SurfaceTabProps) {
   return (
     <section className="surface-tab">
@@ -63,12 +73,17 @@ export default function SurfaceTab({
       <StructuralLinesPanel
         showStructuralLines={showStructuralLines}
         draft={structuralLineDraft}
+        selectedLine={selectedStructuralLine}
         disabled={disabled}
         onShowChange={onStructuralLinesShowChange}
         onStart={onStructuralLineStart}
         onColorChange={onStructuralLineColorChange}
         onSave={onStructuralLineSave}
         onCancel={onStructuralLineCancel}
+        onSelectedColorChange={onSelectedStructuralLineColorChange}
+        onSelectedSave={onSelectedStructuralLineSave}
+        onSelectedDeleteVertex={onSelectedStructuralVertexDelete}
+        onSelectedDeleteLine={onSelectedStructuralLineDelete}
       />
       {actionMessage && <p className="action-message">{actionMessage}</p>}
     </section>

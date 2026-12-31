@@ -434,6 +434,44 @@ async fn set_structural_line_color(
     .await
 }
 
+/// Сохраняет (закрывает) редактирование выделенной структурной линии: снимает
+/// её выделение (кнопка «Сохранить» и `Enter` в сцене).
+#[tauri::command]
+async fn save_selected_structural_line(
+    state: State<'_, EngineState>,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SaveSelectedStructuralLine { reply }).await
+}
+
+/// Удаляет выделенную структурную линию целиком одним шагом истории.
+#[tauri::command]
+async fn delete_selected_structural_line(
+    state: State<'_, EngineState>,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::DeleteSelectedStructuralLine { reply }).await
+}
+
+/// Удаляет выбранную вершину в выделенной структурной линии (если точек > 2).
+#[tauri::command]
+async fn delete_selected_structural_vertex(
+    state: State<'_, EngineState>,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::DeleteSelectedStructuralVertex { reply }).await
+}
+
+/// Задаёт цвет выделенной структурной линии на лету (`#rrggbb`).
+#[tauri::command]
+async fn set_selected_structural_line_color(
+    state: State<'_, EngineState>,
+    color: String,
+) -> Result<Value, String> {
+    send_panel_command(state, |reply| EngineCommand::SetSelectedStructuralLineColor {
+        color,
+        reply,
+    })
+    .await
+}
+
 /// Создаёт сцену: React отправляет команду после монтирования панели,
 /// движок создаёт окно сцены и GPU-ресурсы. Геометрия окна вычисляется от
 /// текущей рабочей области, чтобы сцена заняла пространство справа от
@@ -501,7 +539,11 @@ fn main() {
             start_structural_line,
             cancel_structural_line,
             save_structural_line,
-            set_structural_line_color
+            set_structural_line_color,
+            save_selected_structural_line,
+            delete_selected_structural_line,
+            delete_selected_structural_vertex,
+            set_selected_structural_line_color
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -678,6 +720,7 @@ mod tests {
             group_scale: None,
             show_structural_lines: true,
             structural_line_draft: None,
+            selected_structural_line: None,
             scene_path: None,
             can_undo: false,
             can_redo: false,
@@ -697,6 +740,7 @@ mod tests {
         assert_eq!(value["group_scale"], Value::Null);
         assert_eq!(value["show_structural_lines"], json!(true));
         assert_eq!(value["structural_line_draft"], Value::Null);
+        assert_eq!(value["selected_structural_line"], Value::Null);
         assert_eq!(value["edit_mode"], Value::Null);
         assert_eq!(value["baseline_placement"], Value::Null);
         assert_eq!(value["scene_path"], Value::Null);
@@ -734,6 +778,19 @@ mod tests {
         assert_eq!(
             value["structural_line_draft"],
             json!({"point_count": 2, "color": "#00e5b0", "can_save": true})
+        );
+
+        let mut selected_line = test_snapshot();
+        selected_line.selected_structural_line = Some(mamay_fpv::panel::SelectedStructuralLineDto {
+            index: 1,
+            point_count: 3,
+            color: "#ff4400".to_owned(),
+            selected_vertex: Some(2),
+            can_delete_vertex: true,
+        });
+        assert_eq!(
+            scene_event_payload(&selected_line)["selected_structural_line"],
+            json!({"index": 1, "point_count": 3, "color": "#ff4400", "selected_vertex": 2, "can_delete_vertex": true})
         );
         let mut hidden = test_snapshot();
         hidden.show_structural_lines = false;

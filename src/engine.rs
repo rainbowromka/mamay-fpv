@@ -110,6 +110,18 @@ pub enum EngineCommand {
     SaveStructuralLine { reply: ReplySender },
     /// Изменить текущий цвет активного черновика (`color` — строка `#rrggbb`).
     SetStructuralLineColor { color: String, reply: ReplySender },
+    /// Завершить редактирование выделенной структурной линии и снять её
+    /// выделение (действие кнопки «Сохранить» и клавиши `Enter`). Правки уже
+    /// применены в документе на лету.
+    SaveSelectedStructuralLine { reply: ReplySender },
+    /// Удалить выделенную структурную линию целиком из документа одним шагом
+    /// истории (кнопка «Удалить» в карточке выбранной линии).
+    DeleteSelectedStructuralLine { reply: ReplySender },
+    /// Удалить выбранную в выделенной линии вершину, если точек больше 2
+    /// (действие кнопки «Удалить вершину» и клавиши `Del`).
+    DeleteSelectedStructuralVertex { reply: ReplySender },
+    /// Изменить цвет выделенной структурной линии на лету (`color` — `#rrggbb`).
+    SetSelectedStructuralLineColor { color: String, reply: ReplySender },
     /// Ответить текущим снимком состояния без изменений (начальный снимок
     /// для панели при монтировании).
     RequestSnapshot { reply: ReplySender },

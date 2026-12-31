@@ -127,6 +127,18 @@ impl From<&StructuralLineDraft> for StructuralLineDraftDto {
     }
 }
 
+/// Выделенная структурная линия в снимке панели: индекс в документе, число
+/// точек, текущий цвет `#rrggbb`, выбранная в ней вершина и доступность кнопки
+/// «Удалить вершину».
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SelectedStructuralLineDto {
+    pub index: usize,
+    pub point_count: usize,
+    pub color: String,
+    pub selected_vertex: Option<usize>,
+    pub can_delete_vertex: bool,
+}
+
 /// Снимок состояния сцены для панели: флаги видимости, слои, выбор и активный
 /// режим редактирования растра.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -152,6 +164,8 @@ pub struct SceneSnapshot {
     pub show_structural_lines: bool,
     /// Активный черновик рисования структурной линии (`None` вне режима рисования).
     pub structural_line_draft: Option<StructuralLineDraftDto>,
+    /// Выделенная для редактирования структурная линия (`None` вне выделения).
+    pub selected_structural_line: Option<SelectedStructuralLineDto>,
     /// Путь к файлу сцены, если сцена уже сохранялась или загружалась.
     pub scene_path: Option<String>,
     pub can_undo: bool,
@@ -201,6 +215,7 @@ impl SceneSnapshot {
             group_scale,
             show_structural_lines: scene.show_structural_lines,
             structural_line_draft: None,
+            selected_structural_line: None,
             scene_path: None,
             can_undo: false,
             can_redo: false,
@@ -407,6 +422,25 @@ mod tests {
 
         assert_eq!(value["show_structural_lines"], serde_json::json!(true));
         assert_eq!(value["structural_line_draft"], serde_json::Value::Null);
+        assert_eq!(value["selected_structural_line"], serde_json::Value::Null);
+
+        let selected_dto = SelectedStructuralLineDto {
+            index: 3,
+            point_count: 4,
+            color: "#00e5b0".to_owned(),
+            selected_vertex: Some(2),
+            can_delete_vertex: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&selected_dto).unwrap(),
+            serde_json::json!({
+                "index": 3,
+                "point_count": 4,
+                "color": "#00e5b0",
+                "selected_vertex": 2,
+                "can_delete_vertex": true,
+            })
+        );
 
         let mut draft = StructuralLineDraft::new();
         let draft_dto = StructuralLineDraftDto::from(&draft);

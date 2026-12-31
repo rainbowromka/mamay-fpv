@@ -27,7 +27,7 @@ use crate::history::History;
 use crate::mesh::{LineVertex, axes_lines, selection_outline};
 use crate::panel::{
     BaselinePlacementDto, GroupScaleDto, PanelError, PanelReply, RasterEditModeDto, SceneSnapshot,
-    StructuralLineDraftDto,
+    SelectedStructuralLineDto, StructuralLineDraftDto,
 };
 use crate::raster::{self, DecodedImage};
 use crate::raster_edit::{DragStart, RasterEditKind, RasterEditState};
@@ -36,7 +36,7 @@ use crate::scene::{
     GRID_VIEW_CELLS, RasterLayer, Rect, SURFACE_Z, SceneDocument, raster_swap_pair,
 };
 use crate::scene_io;
-use crate::structural_lines::StructuralLineDraft;
+use crate::structural_lines::{StructuralLineDraft, StructuralLineDrag};
 
 mod helpers;
 mod input;
@@ -161,6 +161,16 @@ pub struct App {
     /// Активная сессия рисования структурной линии (черновик живёт только в
     /// движке и не входит в документ сцены до сохранения).
     structural_line_draft: Option<StructuralLineDraft>,
+    /// Индекс выделенной для редактирования структурной линии в документе.
+    selected_structural_line: Option<usize>,
+    /// Выбранная вершина внутри выделенной структурной линии (для `Del`).
+    selected_structural_vertex: Option<usize>,
+    /// Незавершённое перетаскивание вершины или всей выделенной линии мышью
+    /// (существует только пока зажата ЛКМ; правки уже в документе).
+    structural_line_drag: Option<StructuralLineDrag>,
+    /// Снимок документа до первой смены цвета в текущем сеансе выделения
+    /// линии: серия правок палитрой фиксируется в истории одним шагом.
+    line_color_undo_before: Option<SceneDocument>,
     /// Последние вершины оверлея структурных линий, загруженные в GPU.
     structural_overlay_vertices: Option<Vec<LineVertex>>,
     /// Сообщение о последней ошибке импорта растра (показывается в заголовке).
@@ -359,6 +369,7 @@ impl App {
                 .structural_line_draft
                 .as_ref()
                 .map(StructuralLineDraftDto::from),
+            selected_structural_line: self.selected_structural_line_dto(),
             ..SceneSnapshot::from_document(
                 &self.scene,
                 self.selected_layer,
@@ -426,6 +437,7 @@ impl ApplicationHandler<EngineCommand> for App {
         self.raster_edit = None;
         self.group_move_drag = None;
         self.group_scale = None;
+        self.clear_structural_line_selection_for_reset();
         // GPU-буферы пересоздадутся при возобновлении: сетку и рамку выбора
         // нужно загрузить заново.
         self.grid_step = None;

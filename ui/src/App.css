@@ -545,6 +545,21 @@ body {
   opacity: 0.6;
 }
 
+.structural-selected-card {
+  margin-top: 10px;
+  padding: 8px 10px 10px;
+  border: 1px solid #8a6518;
+  border-radius: 6px;
+  background: #242219;
+}
+
+.structural-selected-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: #ffd166;
+}
+
 .rasters-header {
   margin-top: 14px;
 }

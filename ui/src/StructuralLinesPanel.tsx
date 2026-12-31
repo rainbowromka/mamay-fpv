@@ -1,25 +1,35 @@
-import type { StructuralLineDraftDto } from "./types";
+import type { SelectedStructuralLineDto, StructuralLineDraftDto } from "./types";
 
 type StructuralLinesPanelProps = {
   showStructuralLines: boolean;
   draft: StructuralLineDraftDto | null;
+  selectedLine: SelectedStructuralLineDto | null;
   disabled: boolean;
   onShowChange: (visible: boolean) => void;
   onStart: () => void;
   onColorChange: (color: string) => void;
   onSave: () => void;
   onCancel: () => void;
+  onSelectedColorChange: (color: string) => void;
+  onSelectedSave: () => void;
+  onSelectedDeleteVertex: () => void;
+  onSelectedDeleteLine: () => void;
 };
 
 export default function StructuralLinesPanel({
   showStructuralLines,
   draft,
+  selectedLine,
   disabled,
   onShowChange,
   onStart,
   onColorChange,
   onSave,
   onCancel,
+  onSelectedColorChange,
+  onSelectedSave,
+  onSelectedDeleteVertex,
+  onSelectedDeleteLine,
 }: StructuralLinesPanelProps) {
   const hidden = !showStructuralLines;
 
@@ -27,7 +37,7 @@ export default function StructuralLinesPanel({
     <div className="scene-block structural-lines-panel">
       <h2 className="group-block-title">Структурные линии</h2>
 
-      <label className="checkbox-row" title="Скрывает все структурные линии и их квадратики, отменяет незавершённый черновик">
+      <label className="checkbox-row" title="Скрывает все структурные линии и их квадратики, отменяет незавершённый черновик и снимает выделение линии">
         <input
           type="checkbox"
           checked={showStructuralLines}
@@ -38,7 +48,7 @@ export default function StructuralLinesPanel({
       </label>
       <p className="hint">
         Линии лежат на Z = 0 поверх растров и сетки и не зависят от перемещения, поворота, масштаба,
-        скрытия и удаления растров. Снятие галочки скрывает их и отменяет текущий черновик.
+        скрытия и удаления растров. Снятие галочки скрывает их и сбрасывает текущий черновик или выделение.
       </p>
 
       {draft === null ? (
@@ -57,8 +67,70 @@ export default function StructuralLinesPanel({
           <p className="hint">
             {hidden
               ? "Кнопка неактивна, пока выключена галочка «Показывать структурные линии»."
-              : "Работает и на пустой сцене без растров, и по нескольким растрам сразу. Клик ЛКМ ставит вершину."}
+              : "Клик ЛКМ вне черновика по сохранённой линии выделяет её для правки."}
           </p>
+
+          {selectedLine !== null && (
+            <div className="structural-selected-card">
+              <h3 className="structural-selected-title">
+                Выбранная линия №{selectedLine.index + 1}
+              </h3>
+              <div className="structural-color-row">
+                <label className="structural-color-label">
+                  <span>Цвет линии</span>
+                  <input
+                    type="color"
+                    value={selectedLine.color}
+                    disabled={disabled || hidden}
+                    onChange={(event) => onSelectedColorChange(event.target.value)}
+                  />
+                </label>
+                <span className="layer-meta">Точек: {selectedLine.point_count}</span>
+              </div>
+              <div className="raster-card-actions">
+                <button
+                  type="button"
+                  className="button"
+                  disabled={disabled}
+                  title="Завершить редактирование и снять выделение линии (Enter)"
+                  onClick={onSelectedSave}
+                >
+                  Сохранить
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={disabled || !selectedLine.can_delete_vertex}
+                  title={
+                    selectedLine.selected_vertex === null
+                      ? "Сначала кликните по вершине линии на сцене (Del)"
+                      : selectedLine.point_count <= 2
+                        ? "У линии должно остаться не меньше 2 точек"
+                        : "Удалить выбранную вершину (Del)"
+                  }
+                  onClick={onSelectedDeleteVertex}
+                >
+                  Удалить вершину
+                </button>
+                <button
+                  type="button"
+                  className="button button-danger"
+                  disabled={disabled}
+                  title="Удалить всю эту линию из сцены (откатывается через Ctrl+Z)"
+                  onClick={onSelectedDeleteLine}
+                >
+                  Удалить
+                </button>
+              </div>
+              <p className="hint">
+                Правки применяются сразу. Тяните квадратик — двигается вершина, тяните за отрезок —
+                двигается вся линия. Клик по вершине выбирает её: Del — удалить вершину. Enter или
+                «Сохранить» — закрыть линию (снять выделение). Esc — отменить текущее перетаскивание,
+                а вне перетаскивания — снять выделение. «Удалить» удаляет всю линию. Ctrl+Z / Ctrl+Y —
+                отмена и повтор сохранённых шагов. Камера: ПКМ, СКМ, колесо, WASD/Q/E + Shift.
+              </p>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -97,8 +169,8 @@ export default function StructuralLinesPanel({
           <p className="hint">
             ЛКМ — поставить точку (не ближе 10 px к предыдущей). Enter — сохранить (от 2 точек; после
             сохранения линия не выделяется). Backspace — удалить последнюю точку. Esc или Del — отменить
-            черновик целиком без записи в историю («Удалить» в панели — то же самое). Камера: ПКМ — обзор,
-            СКМ — сдвиг, колесо — зум, WASD/Q/E + Shift — движение, T — полупрозрачность растров.
+            черновик целиком без записи в историю («Удалить» в панели при рисовании — то же самое). Камера:
+            ПКМ — обзор, СКМ — сдвиг, колесо — зум, WASD/Q/E + Shift — движение, T — полупрозрачность растров.
           </p>
         </>
       )}

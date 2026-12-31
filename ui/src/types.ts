@@ -73,6 +73,18 @@ export type StructuralLineDraftDto = {
   can_save: boolean;
 };
 
+export type SelectedStructuralLineDto = {
+  /** Индекс линии в документе движка. */
+  index: number;
+  point_count: number;
+  /** Текущий цвет линии в формате `#rrggbb`. */
+  color: string;
+  /** Индекс выбранной вершины внутри линии (null — вершина не выбрана). */
+  selected_vertex: number | null;
+  /** Можно ли удалить вершину (выбрана вершина и останется ≥ 2 точек). */
+  can_delete_vertex: boolean;
+};
+
 export type SceneSnapshot = {
   show_surface: boolean;
   show_grid: boolean;
@@ -93,6 +105,8 @@ export type SceneSnapshot = {
   show_structural_lines: boolean;
   /** Черновик рисуемой линии (null вне режима рисования). */
   structural_line_draft: StructuralLineDraftDto | null;
+  /** Выделенная для редактирования линия (null вне выделения). */
+  selected_structural_line: SelectedStructuralLineDto | null;
   /** Путь последнего сохранения/загрузки сцены (null — ещё не сохранялась). */
   scene_path: string | null;
   can_undo: boolean;

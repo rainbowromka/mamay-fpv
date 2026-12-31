@@ -28,6 +28,7 @@ impl App {
     pub(super) fn set_baseline_mode_enabled(&mut self, enabled: bool) -> PanelReply {
         if enabled {
             self.cancel_structural_draft_internal();
+            self.cancel_structural_line_selection_internal();
             self.rollback_active_raster_drag();
             self.raster_edit = None;
             self.rollback_group_move_drag();
@@ -51,6 +52,7 @@ impl App {
     pub(super) fn set_group_move_enabled(&mut self, enabled: bool) -> PanelReply {
         if enabled {
             self.cancel_structural_draft_internal();
+            self.cancel_structural_line_selection_internal();
             self.cancel_active_baseline_placement();
             self.rollback_active_raster_drag();
             self.raster_edit = None;
@@ -75,6 +77,7 @@ impl App {
     /// мыши; документ сцены не меняется.
     pub(super) fn start_group_scale(&mut self) -> PanelReply {
         self.cancel_structural_draft_internal();
+        self.cancel_structural_line_selection_internal();
         self.cancel_active_baseline_placement();
         self.rollback_active_raster_drag();
         self.raster_edit = None;
@@ -201,6 +204,7 @@ impl App {
         self.rollback_group_move_drag();
         if index.is_some() {
             self.cancel_structural_draft_internal();
+            self.cancel_structural_line_selection_internal();
             self.scene.baseline_mode_enabled = false;
             self.scene.group_move_enabled = false;
             self.group_scale = None;
@@ -267,6 +271,7 @@ impl App {
         match index {
             Some(index) => {
                 self.cancel_structural_draft_internal();
+                self.cancel_structural_line_selection_internal();
                 self.selected_layer = Some(index);
                 self.scene.baseline_mode_enabled = true;
                 self.history.begin(self.scene.clone());

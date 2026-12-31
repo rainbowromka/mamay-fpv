@@ -164,6 +164,7 @@ export default function App() {
   const rasterOpacityEnabled = snapshot?.raster_opacity_enabled ?? false;
   const showStructuralLines = snapshot?.show_structural_lines ?? true;
   const structuralLineDraft = snapshot?.structural_line_draft ?? null;
+  const selectedStructuralLine = snapshot?.selected_structural_line ?? null;
   const engineReady = state.kind === "running";
 
   return (
@@ -215,6 +216,7 @@ export default function App() {
           showGrid={showGrid}
           showStructuralLines={showStructuralLines}
           structuralLineDraft={structuralLineDraft}
+          selectedStructuralLine={selectedStructuralLine}
           disabled={busy || !engineReady}
           actionMessage={actionMessage}
           onSurfaceChange={(visible) =>
@@ -243,6 +245,24 @@ export default function App() {
           }
           onStructuralLineCancel={() =>
             runCommand(() => invoke("cancel_structural_line"), null)
+          }
+          onSelectedStructuralLineColorChange={(color) => {
+            invoke("set_selected_structural_line_color", { color })
+              .then((result) => {
+                if (result && typeof result === "object" && "layers" in result) {
+                  setSnapshot(result as SceneSnapshot);
+                }
+              })
+              .catch((error) => setActionMessage(String(error)));
+          }}
+          onSelectedStructuralLineSave={() =>
+            runCommand(() => invoke("save_selected_structural_line"), null)
+          }
+          onSelectedStructuralVertexDelete={() =>
+            runCommand(() => invoke("delete_selected_structural_vertex"), null)
+          }
+          onSelectedStructuralLineDelete={() =>
+            runCommand(() => invoke("delete_selected_structural_line"), "Структурная линия удалена")
           }
         />
       )}
